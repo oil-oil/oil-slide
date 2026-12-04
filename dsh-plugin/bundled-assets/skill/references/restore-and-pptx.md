@@ -143,8 +143,14 @@
 
 ```text
 <python> scripts/html_to_pptx.py --html web/index.html --out dist/deck.pptx --audit
+<python> scripts/html_to_pptx.py --html web/index.html --notes notes/speaker-notes.md --out dist/deck.pptx --audit
 <python> scripts/verify_deck.py --html web/index.html --pptx dist/deck.pptx --ref-dir assets/reference --out-dir verify --json
 ```
+
+**演讲者备注写入（`notes/speaker-notes.md`）**：
+- 标准路径为工作区根目录下 `notes/speaker-notes.md`（也可用 `--notes <path>` 指定 `.md` 或 `.json` 文件，传 `--no-auto-notes` 可关闭自动发现）。
+- Markdown 按标题行精确绑定 1-based 页号（支持 `## Slide 1`、`## Slide 01: 开场`、`## 第 1 页`、`## P1`、`## Page 1`、`## S1`），JSON 支持 `{"1": "..."}`、`{"notes": {...}}` 或 `{"slides": [{"slide": 1, "notes": "..."}]}`。
+- 每页备注写入原生 `slide.notes_slide.notes_text_frame.text`；缺页或空白页不顺延错位且不创建多余 `notes_slide`，无备注时完全保持原输出结构；`--from-manifest` 路径同样支持 `notes/speaker-notes.md`、`--notes` 与清单内 `speaker_notes` / 单页 `notes` 字段。
 
 `verify_deck.py` 同时校验 HTML 可见 `<img>` 与 PPTX `<p:pic>` 数量一致（缺失图片以 `pptx-missing-image` 直接阻断），并对 `Arial Black` 字宽漂移风险、非常规字体回退及 `> 15 MB` 过大 `.pptx` 输出预警。用看图能力核对 `verify/compare-html-vs-pptx.png`，确认无意外折行、无字距粘连、无阴影色边、无图形错位。
 
