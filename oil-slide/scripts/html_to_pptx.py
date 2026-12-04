@@ -3017,6 +3017,7 @@ def _build_slide_from_extracted(
     page: Any = None,
     font_profile: str = "auto",
     wrap_mode: str = "reflow",
+    speaker_note: str | None = None,
 ) -> tuple[dict[str, Any], set[str]]:
     slide = prs.slides.add_slide(blank_layout)
 
@@ -3339,6 +3340,8 @@ def _build_slide_from_extracted(
         else 0
     )
 
+    has_notes = _apply_slide_speaker_note(slide, speaker_note)
+
     dropped_images = extracted.get("droppedImages") or []
     stats = {
         "slide": s_idx,
@@ -3347,6 +3350,7 @@ def _build_slide_from_extracted(
         "transition": applied_transition,
         "morph_matched": sorted(matched_morph_ids),
         "animated_shapes": animated_count,
+        "has_notes": has_notes,
     }
     return stats, curr_morph_ids
 
@@ -3367,6 +3371,236 @@ def _is_valid_xml10_char(ch: str) -> bool:
 
 def _strip_xml_control_chars(text: str) -> str:
     return "".join(ch for ch in text if _is_valid_xml10_char(ch))
+
+
+DEFAULT_SPEAKER_NOTES_RELPATH = Path("notes") / "speaker-notes.md"
+MAX_SPEAKER_NOTES_BYTES = 1024 * 1024
+
+_ATX_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
+_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_THEMATIC_BREAK_RE = re.compile(r"^\s{0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
+_SLIDE_HEADING_PATTERNS = (
+    re.compile(r"^(?:slide|page)\s*#?\s*0*([1-9]\d*)(?:$|[\s:：\-–—|.、）】\]\(（/])", re.I),
+    re.compile(r"^[ps]\s*0*([1-9]\d*)(?:$|[\s:：\-–—|.、）】\]\(（/])", re.I),
+    re.compile(r"^第\s*0*([1-9]\d*)\s*[页頁张張](?:$|[\s:：\-–—|.、）】\]\(（/])"),
+)
+
+
+def _clean_speaker_note_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
+    text = _strip_xml_control_chars(text)
+    lines = text.split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and (not lines[-1].strip() or _THEMATIC_BREAK_RE.match(lines[-1])):
+        lines.pop()
+    return "\n".join(line.rstrip() for line in lines).strip()
+
+
+def _parse_slide_number_token(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 1 else None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"0*[1-9]\d*", s):
+        return int(s)
+    m_pref = re.fullmatch(r"(?:slide|page|p|s)[\s_#-]*0*([1-9]\d*)", s, re.I)
+    if m_pref:
+        return int(m_pref.group(1))
+    for pat in _SLIDE_HEADING_PATTERNS:
+        m = pat.match(s)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def parse_speaker_notes_markdown(text: str) -> dict[int, str]:
+    """Parse per-slide speaker notes from Markdown headings (`## Slide 1`, `## 第 1 页`, `## P1`, etc.)."""
+    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    sections: dict[int, list[str]] = {}
+    current_slide: int | None = None
+    buf: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    def _flush() -> None:
+        nonlocal buf
+        if current_slide is not None:
+            cleaned = _clean_speaker_note_text("\n".join(buf))
+            if cleaned:
+                sections.setdefault(current_slide, []).append(cleaned)
+        buf = []
+
+    for line in normalized.split("\n"):
+        m_fence = _FENCE_RE.match(line)
+        if m_fence:
+            marker = m_fence.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            if current_slide is not None:
+                buf.append(line)
+            continue
+
+        if not in_fence:
+            m_head = _ATX_HEADING_RE.match(line)
+            if m_head:
+                heading_body = m_head.group(1).strip()
+                slide_num: int | None = None
+                for pat in _SLIDE_HEADING_PATTERNS:
+                    m_sl = pat.match(heading_body)
+                    if m_sl:
+                        slide_num = int(m_sl.group(1))
+                        break
+                if slide_num is not None:
+                    _flush()
+                    current_slide = slide_num
+                    continue
+
+        if current_slide is not None:
+            buf.append(line)
+
+    _flush()
+    return {idx: "\n\n".join(parts) for idx, parts in sorted(sections.items()) if parts}
+
+
+def parse_speaker_notes_json(data: Any) -> dict[int, str]:
+    """Parse per-slide speaker notes from structured JSON mapping or slide list."""
+    notes: dict[int, str] = {}
+    if isinstance(data, dict):
+        if isinstance(data.get("notes"), (dict, list)) and len(data) <= 4:
+            return parse_speaker_notes_json(data["notes"])
+        if isinstance(data.get("slides"), list):
+            return parse_speaker_notes_json(data["slides"])
+        for raw_k, raw_v in data.items():
+            idx = _parse_slide_number_token(raw_k)
+            if idx is None:
+                continue
+            if isinstance(raw_v, dict):
+                raw_v = raw_v.get("notes", raw_v.get("text", ""))
+            cleaned = _clean_speaker_note_text(raw_v)
+            if cleaned:
+                notes[idx] = cleaned
+        return dict(sorted(notes.items()))
+
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            idx = _parse_slide_number_token(
+                item.get("slide")
+                if item.get("slide") is not None
+                else item.get("slide_number", item.get("slideIdx", item.get("page")))
+            )
+            if idx is None:
+                continue
+            raw_v = item.get("notes") if item.get("notes") is not None else item.get("text", "")
+            cleaned = _clean_speaker_note_text(raw_v)
+            if cleaned:
+                notes[idx] = cleaned
+        return dict(sorted(notes.items()))
+
+    return {}
+
+
+def _normalize_speaker_notes_map(raw_notes: dict[Any, Any] | None) -> dict[int, str]:
+    if not isinstance(raw_notes, dict):
+        return {}
+    out: dict[int, str] = {}
+    for k, v in raw_notes.items():
+        idx = _parse_slide_number_token(k)
+        if idx is None:
+            continue
+        cleaned = _clean_speaker_note_text(v)
+        if cleaned:
+            out[idx] = cleaned
+    return dict(sorted(out.items()))
+
+
+def load_speaker_notes(notes_path: Path | str, *, max_bytes: int = MAX_SPEAKER_NOTES_BYTES) -> dict[int, str]:
+    """Load per-slide speaker notes from a Markdown (`.md`/`.txt`) or JSON (`.json`) file."""
+    p = Path(notes_path).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Speaker notes file not found: {p}")
+    raw_bytes = p.read_bytes()
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"Speaker notes file exceeds {max_bytes} bytes: {p}")
+    text = raw_bytes.decode("utf-8", errors="replace")
+    if p.suffix.lower() == ".json":
+        return parse_speaker_notes_json(json.loads(text))
+    return parse_speaker_notes_markdown(text)
+
+
+def _discover_default_speaker_notes(root_dir: Path, *, boundary_root: Path | None = None) -> Path | None:
+    """Safely locate `<root_dir>/notes/speaker-notes.md` without following symlinks outside `boundary_root`."""
+    try:
+        root_abs = root_dir.resolve()
+        bound_abs = boundary_root.resolve() if boundary_root is not None else root_abs
+    except OSError:
+        return None
+    notes_dir = root_abs / DEFAULT_SPEAKER_NOTES_RELPATH.parent
+    notes_file = root_abs / DEFAULT_SPEAKER_NOTES_RELPATH
+    try:
+        if notes_dir.is_symlink() or notes_file.is_symlink():
+            return None
+        if not notes_file.is_file():
+            return None
+        resolved = notes_file.resolve()
+        if not _is_within_root(resolved, bound_abs):
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
+def _resolve_effective_speaker_notes(
+    *,
+    notes_path: Path | str | None = None,
+    speaker_notes: dict[Any, Any] | None = None,
+    auto_discover_root: Path | None = None,
+    boundary_root: Path | None = None,
+    auto_discover_notes: bool = True,
+) -> tuple[dict[int, str], str | None]:
+    if speaker_notes is not None:
+        return _normalize_speaker_notes_map(speaker_notes), "inline"
+    if notes_path is not None:
+        p = Path(notes_path)
+        resolved = p.resolve()
+        if boundary_root is not None and not _is_within_root(resolved, boundary_root.resolve()):
+            raise ValueError(f"Speaker notes file escapes allowed_root: {resolved}")
+        return load_speaker_notes(resolved), str(resolved)
+    if auto_discover_notes and auto_discover_root is not None:
+        discovered = _discover_default_speaker_notes(auto_discover_root, boundary_root=boundary_root)
+        if discovered is not None:
+            try:
+                return load_speaker_notes(discovered), str(discovered)
+            except Exception:
+                return {}, None
+    return {}, None
+
+
+def _apply_slide_speaker_note(slide: Any, note_text: str | None) -> bool:
+    """Write non-empty speaker note text to `slide.notes_slide.notes_text_frame.text`; skip when empty."""
+    cleaned = _clean_speaker_note_text(note_text)
+    if not cleaned:
+        return False
+    notes_slide = slide.notes_slide
+    tf = notes_slide.notes_text_frame
+    if tf is not None:
+        tf.text = cleaned
+        return True
+    return False
 
 
 def _resolve_deck_title(prs: Any, explicit_title: str | None = None, fallback_stem: str = "") -> str:
@@ -3481,12 +3715,48 @@ def build_pptx_from_manifest(
     port: int | None = None,
     font_profile: str = "auto",
     wrap_mode: str = "reflow",
+    notes_path: Path | str | None = None,
+    speaker_notes: dict[Any, Any] | None = None,
+    auto_discover_notes: bool = True,
 ) -> dict[str, Any]:
     """Build a native editable PPTX directly from a versioned slide manifest with zero Playwright/Chromium."""
     validate_slide_manifest(manifest)
 
     out_abs = Path(out_path).resolve()
     out_abs.parent.mkdir(parents=True, exist_ok=True)
+
+    auto_root: Path | None = None
+    if isinstance(assets, (str, Path)):
+        cand_dir = Path(assets)
+        if cand_dir.is_dir():
+            auto_root = cand_dir
+    elif serve_root is not None and Path(serve_root).is_dir():
+        auto_root = Path(serve_root)
+
+    notes_map: dict[int, str] = {}
+    notes_source: str | None = None
+    if notes_path is None and speaker_notes is None and auto_discover_notes and auto_root is not None:
+        disc_map, disc_src = _resolve_effective_speaker_notes(
+            auto_discover_root=auto_root,
+            boundary_root=allowed_root,
+            auto_discover_notes=True,
+        )
+        notes_map.update(disc_map)
+        notes_source = disc_src
+    if manifest.get("speaker_notes") is not None:
+        manifest_notes = parse_speaker_notes_json(manifest.get("speaker_notes"))
+        if manifest_notes:
+            notes_map.update(manifest_notes)
+            notes_source = notes_source or "manifest"
+    if notes_path is not None or speaker_notes is not None:
+        explicit_map, explicit_src = _resolve_effective_speaker_notes(
+            notes_path=notes_path,
+            speaker_notes=speaker_notes,
+            boundary_root=allowed_root,
+            auto_discover_notes=False,
+        )
+        notes_map = explicit_map
+        notes_source = explicit_src
 
     canvas = manifest["canvas"]
     canvas_w = int(round(float(canvas["width"])))
@@ -3516,6 +3786,11 @@ def build_pptx_from_manifest(
         )
         for idx, slide_data in enumerate(manifest["slides"], start=1):
             s_idx = int(slide_data.get("slideIdx") or idx)
+            slide_note = notes_map.get(s_idx)
+            if not slide_note and notes_path is None and speaker_notes is None:
+                inline_note = _clean_speaker_note_text(slide_data.get("notes"))
+                if inline_note:
+                    slide_note = inline_note
             stats, prev_morph_ids = _build_slide_from_extracted(
                 prs,
                 blank_layout,
@@ -3529,6 +3804,7 @@ def build_pptx_from_manifest(
                 page=None,
                 font_profile=font_profile,
                 wrap_mode=wrap_mode,
+                speaker_note=slide_note,
             )
             per_slide_stats.append(stats)
 
@@ -3540,6 +3816,7 @@ def build_pptx_from_manifest(
         fallback_stem=out_abs.stem,
     )
     prs.save(str(out_abs))
+    notes_slides = [int(st["slide"]) for st in per_slide_stats if st.get("has_notes")]
     result: dict[str, Any] = {
         "ok": True,
         "out": str(out_abs),
@@ -3547,7 +3824,11 @@ def build_pptx_from_manifest(
         "canvas": {"width": canvas_w, "height": canvas_h},
         "slide_count": len(per_slide_stats),
         "compiled_slides": per_slide_stats,
+        "notes_count": len(notes_slides),
+        "notes_slides": notes_slides,
     }
+    if notes_source:
+        result["notes_source"] = notes_source
     if do_audit:
         audit = audit_compiled_pptx(
             out_abs,
@@ -3771,6 +4052,9 @@ def compile_html_to_pptx(
     height: int | None = None,
     font_profile: str = "auto",
     wrap_mode: str = "reflow",
+    notes_path: Path | str | None = None,
+    speaker_notes: dict[Any, Any] | None = None,
+    auto_discover_notes: bool = True,
 ) -> dict[str, Any]:
     from playwright.sync_api import sync_playwright
 
@@ -3787,6 +4071,14 @@ def compile_html_to_pptx(
     if not _is_within_root(serve_root, boundary_root):
         serve_root = boundary_root
         rel_url = html_abs.relative_to(serve_root).as_posix()
+
+    notes_map, notes_source = _resolve_effective_speaker_notes(
+        notes_path=notes_path,
+        speaker_notes=speaker_notes,
+        auto_discover_root=serve_root,
+        boundary_root=boundary_root if allowed_root is not None else None,
+        auto_discover_notes=auto_discover_notes,
+    )
 
     canvas_w, canvas_h = _detect_html_canvas_size(html_abs, width=width, height=height, ratio=ratio)
     slide_w_emu = round(canvas_w * EMU_PER_PX)
@@ -3889,6 +4181,7 @@ def compile_html_to_pptx(
                         page=page,
                         font_profile=font_profile,
                         wrap_mode=wrap_mode,
+                        speaker_note=notes_map.get(s_idx),
                     )
                     per_slide_stats.append(stats)
 
@@ -3906,6 +4199,7 @@ def compile_html_to_pptx(
         fallback_stem=out_abs.stem,
     )
     prs.save(str(out_abs))
+    notes_slides = [int(st["slide"]) for st in per_slide_stats if st.get("has_notes")]
     result: dict[str, Any] = {
         "ok": True,
         "html": str(html_abs),
@@ -3914,7 +4208,11 @@ def compile_html_to_pptx(
         "canvas": {"width": canvas_w, "height": canvas_h},
         "slide_count": len(per_slide_stats),
         "compiled_slides": per_slide_stats,
+        "notes_count": len(notes_slides),
+        "notes_slides": notes_slides,
     }
+    if notes_source:
+        result["notes_source"] = notes_source
     if do_audit:
         audit = audit_compiled_pptx(
             out_abs,
@@ -3981,6 +4279,19 @@ def main() -> int:
         default="reflow",
         help="Text wrapping mode: reflow merges soft-wrapped lines into editable paragraphs; exact keeps 1 paragraph per visual line (default: reflow)",
     )
+    parser.add_argument(
+        "--notes",
+        dest="notes",
+        type=Path,
+        default=None,
+        help="Optional path to speaker notes Markdown (.md) or JSON (.json); auto-discovers notes/speaker-notes.md when omitted",
+    )
+    parser.add_argument(
+        "--no-auto-notes",
+        dest="no_auto_notes",
+        action="store_true",
+        help="Disable automatic discovery of notes/speaker-notes.md",
+    )
     parser.add_argument("--audit", action="store_true", help="Re-open saved PPTX and audit shapes/text boxes")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()
@@ -4012,6 +4323,8 @@ def main() -> int:
             do_audit=args.audit or True,
             font_profile=args.font_profile,
             wrap_mode=args.wrap_mode,
+            notes_path=args.notes,
+            auto_discover_notes=not args.no_auto_notes,
         )
     else:
         res = compile_html_to_pptx(
@@ -4023,6 +4336,8 @@ def main() -> int:
             height=args.height,
             font_profile=args.font_profile,
             wrap_mode=args.wrap_mode,
+            notes_path=args.notes,
+            auto_discover_notes=not args.no_auto_notes,
         )
 
     if args.json:

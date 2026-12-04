@@ -118,7 +118,7 @@ metadata:
 
 2. 按页写 `web/slides/s01.html` … `web/slides/sNN.html`（4 页及以上且宿主支持并行子 Agent 时按页并行生成，每落盘一页即可跑 `deck_shell.py` 提前预览；单页改稿直接改 `web/slides/sNN.html`，不翻编译后的 `web/index.html`）；
 
-3. 用 `deck_shell.py` 组装（默认 `motion: "none"` 静态；要动画才设 `"refined"|"cinematic"`），再用 `verify_deck.py --skip-pptx` 核验（单页改稿可加 `--slides 4` 增量复验）；仅在需要 `.pptx` 时编译并核验：
+3. 用 `deck_shell.py` 组装（默认 `motion: "none"` 静态；要动画才设 `"refined"|"cinematic"`），再用 `verify_deck.py --skip-pptx` 核验（单页改稿可加 `--slides 4` 增量复验）；需要演讲者备注时写入 `notes/speaker-notes.md`（按 `## Slide 1` / `## 第 1 页` / `## P1` 分页），仅在需要 `.pptx` 时编译并核验（`html_to_pptx.py` 会自动读取 `notes/speaker-notes.md` 或 `--notes <path>` 按页号写入原生 PPTX 备注栏，缺页留空不错位）：
 
 ```text
 <python> scripts/deck_shell.py --slides-dir web/slides --theme web/theme.json --ratio 16:9 --out web/index.html --json
@@ -155,7 +155,7 @@ metadata:
 | --- | --- |
 | [measure_slide_layout.py](scripts/measure_slide_layout.py) | 吸色、底图纹理判定与画布像素坐标骨架量测（16:9 / 3:4 / 9:16 / 1:1） |
 | [deck_shell.py](scripts/deck_shell.py) | 确定性组装无缝 HTML 舞台（16:9 / 3:4 / 9:16 / 1:1） |
-| [html_to_pptx.py](scripts/html_to_pptx.py) | HTML→原生 `.pptx` 编译器（0.5 pt/px，自动设尺寸与锁定 `<p:bg>`） |
+| [html_to_pptx.py](scripts/html_to_pptx.py) | HTML→原生 `.pptx` 编译器（0.5 pt/px，自动设尺寸、锁定 `<p:bg>` 并写入演讲者备注） |
 | [verify_deck.py](scripts/verify_deck.py) | `--skip-pptx` 快速 HTML 核验、`--slides` 增量核验与 HTML/PPTX 对比 |
 | [export_images.py](scripts/export_images.py) | 校验画幅与分辨率，导出 `dist/images/01..NN.png` 与 `dist/images.zip` |
 | [render_gradient.py](scripts/render_gradient.py) | 无色带平滑渐变底图生成（可选） |
