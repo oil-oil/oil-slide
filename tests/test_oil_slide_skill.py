@@ -474,6 +474,69 @@ class TestOilArtPptSkill(unittest.TestCase):
             self.assertAlmostEqual(vp["stageRect"]["width"], 1120.0, delta=1.5)
             self.assertAlmostEqual(vp["stageRect"]["height"], 630.0, delta=1.5)
 
+    def test_measure_reference_deck_ignores_overviews_and_keeps_file_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_dir = Path(tmp) / "assets" / "reference"
+            ref_dir.mkdir(parents=True)
+            overview = Image.new("RGB", (480, 450))
+            for number in range(1, 16):
+                color = (220 + number, 230, 245)
+                image = Image.new("RGB", (480, 270), color)
+                ImageDraw.Draw(image).text((30, 60), f"Slide {number}", fill="black")
+                image.save(ref_dir / f"s{number}.png")
+                row, col = divmod(number - 1, 3)
+                overview.paste(image.resize((160, 90)), (col * 160, row * 90))
+            for name in ("deck-3x5.png", "deck-2x2.png", "deck-4x4.webp", "overview-3x5.jpg",
+                         "contact-sheet.jpeg", "style-ref.png", "swatch.webp", "bg-plate.jpg", "s3.full.webp"):
+                overview.save(ref_dir / name)
+            overview.save(ref_dir / "slide-3.jpg")
+
+            report = run_py(SCRIPTS_DIR / "measure_slide_layout.py", ["--ref-dir", str(ref_dir), "--json"])
+            self.assertEqual(report.returncode, 0, report.stderr)
+            measured = json.loads(report.stdout)
+            self.assertEqual(measured["slide_count"], 15)
+            self.assertEqual(
+                [(row["slide"], Path(row["file"]).name, row["bg_hex"]) for row in measured["slides"]],
+                [(n, f"s{n}.png", f"#{220 + n:02X}E6F5") for n in range(1, 16)],
+            )
+
+    def test_verify_pairs_sparse_refs_and_blocks_embedded_overviews(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_dir = Path(tmp)
+            names = ["s1.png", "slide-3.jpg", "deck-3x5.png", "deck-2x2.png",
+                     "deck-4x4.webp", "overview-3x5.jpg", "contact-sheet.jpeg", "bg-plate.png"]
+            for name in names:
+                Image.new("RGB", (480, 270), "white").save(ref_dir / name)
+            proc = subprocess.run(
+                [sys.executable, "-c",
+                 "import json, sys; from pathlib import Path; "
+                 "from deck_shell import find_baked_reference_embeds; "
+                 "from verify_deck import find_reference_images; "
+                 "print(json.dumps(["
+                 "[p.name if p else None for p in find_reference_images(Path(sys.argv[1]), 4)],"
+                 "find_baked_reference_embeds(sys.argv[2])]))",
+                 str(ref_dir), " ".join(f"assets/reference/{name}" for name in names)],
+                cwd=SCRIPTS_DIR, text=True, capture_output=True, check=True,
+            )
+            paired, baked = json.loads(proc.stdout)
+            self.assertEqual(paired, ["s1.png", None, "slide-3.jpg", None])
+            self.assertEqual(baked, sorted(f"assets/reference/{name}" for name in names[:-1]))
+
+    def test_measure_explicit_and_sparse_refs_use_filename_page_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_dir = Path(tmp)
+            names = ["slide-7.png", "01.png", "s12-cover.png"]
+            for name in names:
+                Image.new("RGB", (480, 270), "white").save(ref_dir / name)
+            for args in (["--ref-dir", str(ref_dir)], [str(ref_dir / name) for name in names]):
+                with self.subTest(args=args):
+                    report = run_py(SCRIPTS_DIR / "measure_slide_layout.py", [*args, "--json"])
+                    self.assertEqual(report.returncode, 0, report.stderr)
+                    self.assertEqual(
+                        {row["slide"]: Path(row["file"]).name for row in json.loads(report.stdout)["slides"]},
+                        {1: "01.png", 7: "slide-7.png", 12: "s12-cover.png"},
+                    )
+
     def test_measure_slide_layout_light_and_dark(self) -> None:
         from PIL import ImageDraw
 

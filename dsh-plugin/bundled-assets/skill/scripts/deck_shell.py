@@ -22,6 +22,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+from reference_images import find_baked_reference_embeds
+
 CANVAS_PRESETS: dict[str, tuple[int, int, str]] = {
     "16:9": (1920, 1080, "16:9"),
     "3:4": (1080, 1440, "3:4"),
@@ -389,19 +394,6 @@ def _build_header_html(header_cfg: dict[str, Any], slide_num: int, total_slides:
         right_html = ""
 
     return f'        <header class="slide-header">{left_html}{right_html}</header>'
-
-
-_BAKED_REF_RE = re.compile(
-    r"assets/reference/(?:s\d+|deck-2x2|overview[^\s\"'()]*)\.(?:png|jpe?g|webp)",
-    re.IGNORECASE,
-)
-
-
-def find_baked_reference_embeds(text: str) -> list[str]:
-    """Return any text-baked reference draft image paths embedded in HTML/CSS."""
-    if not text:
-        return []
-    return sorted(set(_BAKED_REF_RE.findall(text)))
 
 
 def lint_deck_html(html_text: str) -> list[str]:
