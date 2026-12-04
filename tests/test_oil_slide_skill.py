@@ -486,7 +486,8 @@ class TestOilArtPptSkill(unittest.TestCase):
                 image.save(ref_dir / f"s{number}.png")
                 row, col = divmod(number - 1, 3)
                 overview.paste(image.resize((160, 90)), (col * 160, row * 90))
-            for name in ("deck-3x5.png", "deck-2x2.png", "deck-4x4.webp", "overview-3x5.jpg",
+            for name in ("deck-3x5.png", "deck-2x2.png", "deck-4x4.png", "overview-3x5.png",
+                         "deck-4x4.webp", "overview-3x5.jpg",
                          "contact-sheet.jpeg", "style-ref.png", "swatch.webp", "bg-plate.jpg", "s3.full.webp"):
                 overview.save(ref_dir / name)
             overview.save(ref_dir / "slide-3.jpg")
