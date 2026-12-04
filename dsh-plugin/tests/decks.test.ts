@@ -40,7 +40,7 @@ afterEach(async () => {
 });
 
 describe("workspace deck scanner, HTML preview inliner & doctor", () => {
-  it("scans nested decks, sorts slides numerically, detects 2x2 overview and stale PPTX", async () => {
+  it("scans nested decks, sorts slides numerically, detects grid overviews and stale PPTX", async () => {
     const ws = await mkdtemp(join(tmpdir(), "dsh-oil-decks-ws-"));
     tempDirs.push(ws);
 
@@ -55,7 +55,10 @@ describe("workspace deck scanner, HTML preview inliner & doctor", () => {
     await writeFile(join(deckDir, "assets", "reference", "s10-close.png"), TINY_PNG);
     await writeFile(join(deckDir, "assets", "reference", "s2-metrics.png"), TINY_PNG);
     await writeFile(join(deckDir, "assets", "reference", "s1-cover.png"), TINY_PNG);
-    await writeFile(join(deckDir, "assets", "reference", "deck-2x2-overview.png"), TINY_PNG);
+    await writeFile(join(deckDir, "assets", "reference", "deck-3x5.png"), TINY_PNG);
+    await writeFile(join(deckDir, "assets", "reference", "deck-4x4.webp"), TINY_PNG);
+    await writeFile(join(deckDir, "assets", "reference", "overview-2x2.png"), TINY_PNG);
+    await writeFile(join(deckDir, "assets", "reference", "style-ref.webp"), TINY_PNG);
     await writeFile(join(deckDir, "assets", "reference", "style-swatch.png"), TINY_PNG);
     await writeFile(join(deckDir, "assets", "reference", "bg-plate.png"), TINY_PNG);
     await writeFile(join(deckDir, "assets", "reference", "bg-plate.json"), '{"source":"s1"}');
@@ -90,7 +93,8 @@ describe("workspace deck scanner, HTML preview inliner & doctor", () => {
     expect(deck.slides.some((s) => s.name.includes("bg-plate"))).toBe(false);
     expect(deck.exploreSlides.map((s) => s.name)).toEqual(["opt-a.png"]);
     expect(deck.exploreSlides[0]?.kind).toBe("explore");
-    expect(deck.overview?.name).toBe("deck-2x2-overview.png");
+    expect(deck.overview?.name).toBe("deck-3x5.png");
+    expect(deck.overview?.label).toBe("3×5 总览");
     expect(deck.verifyImages).toHaveLength(1);
     expect(deck.htmlRelPath).toBe("decks/q4-launch/web/index.html");
     expect(deck.pptxRelPath).toBe("decks/q4-launch/dist/deck.pptx");

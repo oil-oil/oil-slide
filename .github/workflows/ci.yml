@@ -37,6 +37,10 @@ jobs:
           node-version: "22"
           cache: pnpm
           cache-dependency-path: dsh-plugin/pnpm-lock.yaml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install pillow
       - name: Install & verify dsh-oil-slide
         run: |
           pnpm --dir dsh-plugin install --frozen-lockfile

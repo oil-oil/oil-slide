@@ -34,6 +34,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 import crop_asset as ca
 import measure_slide_layout as msl
+from reference_images import discover_reference_images, find_baked_reference_embeds
 
 
 def _load_sibling_module(module_stem: str) -> Any | None:
@@ -1715,10 +1716,6 @@ def capture_html_slides(
             stats[side_name] = (max_run, max_run / float(max(1, len(vals))))
         return stats
 
-    baked_ref_re = re.compile(
-        r"assets/reference/(?:s\d+|deck-2x2|overview[^\s\"'()]*)\.(?:png|jpe?g|webp)",
-        re.IGNORECASE,
-    )
     crop_cutout_re = re.compile(r"(?:^|/)assets/(?:crops|cutouts)/", re.IGNORECASE)
     residual_text_cache: dict[Path, dict[str, Any]] = {}
     slide_area = float(max(1, width * height))
@@ -1744,13 +1741,11 @@ def capture_html_slides(
                 "remove feTurbulence/feDisplacementMap/feConvolveMatrix and use lightweight CSS gradients or assets/plates/."
             )
 
-        baked_hits = sorted(
-            {
-                src
-                for src in (m.get("allImgSrcs") or [])
-                if baked_ref_re.search(str(src or ""))
-            }
-        )
+        baked_hits = sorted({
+            src
+            for src in m.get("allImgSrcs") or []
+            if find_baked_reference_embeds(str(src or ""))
+        })
         if baked_hits:
             issues.append(
                 f"Slide {item['slide']}: baked-reference-embed — embedded text-baked Stage-1 reference draft(s) "
@@ -2543,29 +2538,8 @@ def stitch_side_by_side(
 
 
 def find_reference_images(ref_dir: Path, slide_count: int) -> list[Path | None]:
-    if not ref_dir.is_dir():
-        return [None] * slide_count
-
-    image_exts = {".png", ".jpg", ".jpeg", ".webp"}
-    candidates = [
-        p for p in sorted(ref_dir.iterdir())
-        if p.is_file()
-        and p.suffix.lower() in image_exts
-        and not p.name.lower().endswith(".preview.webp")
-        and not any(skip in p.stem.lower() for skip in ("overview", "2x2", "grid", "sheet", "compare", "preview"))
-    ]
-
-    matched: list[Path | None] = []
-    for idx in range(1, slide_count + 1):
-        pat = re.compile(rf"(?:^|[^0-9])(?:s|slide)?0?{idx}(?:[^0-9]|$)", re.IGNORECASE)
-        hits = [p for p in candidates if pat.search(p.stem)]
-        if hits:
-            matched.append(hits[-1])
-        elif idx <= len(candidates):
-            matched.append(candidates[idx - 1])
-        else:
-            matched.append(None)
-    return matched
+    by_num = discover_reference_images(ref_dir)
+    return [by_num.get(number) for number in range(1, slide_count + 1)]
 
 
 BG_DELTA_E_THRESHOLD = 12.0

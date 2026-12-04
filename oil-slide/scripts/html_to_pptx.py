@@ -1995,11 +1995,8 @@ def _apply_slide_timing(slide: Any, anim_entries: list[dict[str, Any]], preset_c
                 text_sp_ids.add(int(c_nv_pr.get("id")))
 
     bld_spids = [int(e["spid"]) for e in dedup if int(e["spid"]) in text_sp_ids]
-    bld_lst_xml = (
-        f"<p:bldLst>{''.join(f'<p:bldP spid=\"{sid}\" grpId=\"0\"/>' for sid in bld_spids)}</p:bldLst>"
-        if bld_spids
-        else ""
-    )
+    bld_entries_xml = "".join(f'<p:bldP spid="{sid}" grpId="0"/>' for sid in bld_spids)
+    bld_lst_xml = f"<p:bldLst>{bld_entries_xml}</p:bldLst>" if bld_entries_xml else ""
     timing_xml = (
         f'<p:timing xmlns:p="{_NS_P}">'
         f"<p:tnLst><p:par>"

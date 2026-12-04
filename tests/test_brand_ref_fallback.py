@@ -101,6 +101,7 @@ class TestBrandRefBrowserDiscoveryAndFallback(unittest.TestCase):
 
             with (
                 patch.object(brand_ref, "find_browser", return_value=None),
+                patch.dict(os.environ, {"CHROME_BIN": "", "CHROMIUM_BIN": "", "OIL_CHROME_BIN": ""}),
                 patch.dict(sys.modules, {"playwright.sync_api": SimpleNamespace(sync_playwright=lambda: _FakePW())}),
             ):
                 meta = brand_ref.rasterize_logo(svg_path, out_png, color_hex="#3A83EF", size_px=128)

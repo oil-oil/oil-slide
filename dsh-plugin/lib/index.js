@@ -740,20 +740,24 @@ function parseSlideNumber(filename) {
 	}
 	return null;
 }
+const OVERVIEW_GRID = /(?:^|[._-])(\d+)[x×](\d+)(?=$|[._-])/i;
 function isOverviewFilename(filename) {
 	const lower = filename.toLowerCase();
-	return lower.includes("2x2") || lower.includes("overview") || lower.includes("contact-sheet") || lower.includes("grid");
+	return OVERVIEW_GRID.test(lower) || lower.includes("overview") || lower.includes("contact-sheet") || lower.includes("grid");
 }
 function isIgnoredAuxImage(filename) {
-	const lower = filename.toLowerCase();
-	return lower.includes("style-swatch") || lower.includes("bg-plate") || lower.includes("brand-ref") || lower === "s1-ref.jpg" || lower.endsWith("-ref.jpg") || lower.endsWith("-ref.png");
+	const stem = filename.slice(0, -extname(filename).length).toLowerCase();
+	return /(?:^|[._-])(?:brand|swatch|compare|preview|full|bg-plate|style-ref)(?=$|[._-])|[._-]ref$/.test(stem);
 }
 function isIgnoredSlideRelPath(relPath) {
 	const normalized = relPath.replace(/\\/g, "/").toLowerCase();
 	return /(?:^|\/)assets\/media\/(?:research|derived)(?:\/|$)/.test(normalized);
 }
 function labelForSlide(filename, slideNumber, kind) {
-	if (kind === "overview") return "2×2 总览";
+	if (kind === "overview") {
+		const grid = filename.match(OVERVIEW_GRID);
+		return grid ? `${grid[1]}×${grid[2]} 总览` : "总览";
+	}
 	if (kind === "verify" || kind === "explore") return filename.replace(/\.[^.]+$/, "");
 	if (slideNumber !== null) return `第 ${slideNumber} 页`;
 	return filename.replace(/\.[^.]+$/, "");
