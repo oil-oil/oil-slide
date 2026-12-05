@@ -161,6 +161,79 @@
       };
     };
 
+    const parseCssAngleDeg = (raw) => {
+      if (!raw || raw === 'none') return 0;
+      const parts = String(raw).trim().split(/\s+/);
+      let sign = 1;
+      let angleTok = '';
+      if (parts.length === 1) {
+        angleTok = parts[0];
+      } else if (parts.length === 2 && parts[0].toLowerCase() === 'z') {
+        angleTok = parts[1];
+      } else if (parts.length === 4) {
+        const ax = parseFloat(parts[0]);
+        const ay = parseFloat(parts[1]);
+        const az = parseFloat(parts[2]);
+        if (Math.abs(ax) < 1e-6 && Math.abs(ay) < 1e-6 && Math.abs(az) > 1e-6) {
+          sign = az < 0 ? -1 : 1;
+          angleTok = parts[3];
+        } else {
+          return 0;
+        }
+      } else {
+        return 0;
+      }
+      const m = angleTok.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)$/i);
+      if (!m) return 0;
+      const val = parseFloat(m[1]);
+      if (!Number.isFinite(val)) return 0;
+      const unit = m[2].toLowerCase();
+      let deg = val;
+      if (unit === 'rad') deg = val * (180.0 / Math.PI);
+      else if (unit === 'grad') deg = val * 0.9;
+      else if (unit === 'turn') deg = val * 360.0;
+      return sign * deg;
+    };
+
+    const getOwnRotationDeg = (cs) => {
+      if (!cs || cs.display === 'inline' || cs.display === 'contents') return 0;
+      let deg = 0;
+      if (cs.rotate && cs.rotate !== 'none') {
+        deg += parseCssAngleDeg(cs.rotate);
+      }
+      const t = cs.transform;
+      if (t && t !== 'none') {
+        const m2 = t.match(/^matrix\(([^)]+)\)$/);
+        if (m2) {
+          const p = m2[1].split(',').map(Number);
+          if (p.length === 6 && p.every(Number.isFinite)) {
+            deg += Math.atan2(p[1], p[0]) * (180.0 / Math.PI);
+          }
+        } else {
+          const m3 = t.match(/^matrix3d\(([^)]+)\)$/);
+          if (m3) {
+            const p = m3[1].split(',').map(Number);
+            if (p.length === 16 && p.every(Number.isFinite)) {
+              deg += Math.atan2(p[1], p[0]) * (180.0 / Math.PI);
+            }
+          }
+        }
+      }
+      return deg;
+    };
+
+    const getVisualTextRotationDeg = (el) => {
+      let cur = el;
+      let total = 0;
+      while (cur && cur !== slide) {
+        total += getOwnRotationDeg(getComputedStyle(cur));
+        cur = cur.parentElement;
+      }
+      let norm = ((total + 180) % 360 + 360) % 360 - 180;
+      if (norm <= -180) norm += 360;
+      return Math.abs(norm) > 0.5 ? Math.round(norm * 100) / 100 : 0;
+    };
+
     const hasTransformedAncestor = (el) => {
       let cur = el.parentElement;
       while (cur && cur !== slide) {
@@ -630,9 +703,20 @@
               const natRatio = el.naturalWidth / Math.max(1, el.naturalHeight);
               const boxRatio = contentW / contentH;
               const ratioMismatch = Math.abs(natRatio - boxRatio) / Math.max(natRatio, boxRatio) > 0.025;
+              const rawSrc = el.currentSrc || el.getAttribute('src') || '';
+              const attrSrc = el.getAttribute('src') || '';
+              const isSvgUrl = (u) => {
+                const s = String(u || '').trim();
+                if (!s) return false;
+                if (/^data:image\/svg\+xml\b/i.test(s)) return true;
+                const clean = s.split(/[?#]/, 1)[0];
+                return /\.svgz?$/i.test(clean);
+              };
+              const isSvg = isSvgUrl(rawSrc) || isSvgUrl(attrSrc);
               const hasFilter = cs.filter && cs.filter !== 'none';
               const hasClip = (cs.clipPath && cs.clipPath !== 'none') || isClippedByAncestor(el, r);
               const needsCapture = Boolean(
+                isSvg ||
                 tf.hasTransform ||
                 hasTransformedAncestor(el) ||
                 radiusPx >= 1.5 ||
@@ -651,7 +735,7 @@
               const imgItem = {
                 kind: 'img',
                 captureId: cid,
-                src: el.currentSrc || el.getAttribute('src') || '',
+                src: rawSrc,
                 naturalWidth: el.naturalWidth,
                 naturalHeight: el.naturalHeight,
                 opacity: effOpacity,
@@ -661,6 +745,9 @@
                 domOrder: ++domOrder,
                 motion,
               };
+              if (isSvg) {
+                imgItem.isSvg = true;
+              }
               if (hasAnyBorder) {
                 imgItem.borders = {
                   top: [bt, btc],
@@ -1011,6 +1098,7 @@
       while (cur && cur !== slide) {
         const cs = getComputedStyle(cur);
         if (isBlockDisplay(cs.display)) return cur;
+        if (Math.abs(getOwnRotationDeg(cs)) > 0.5) return cur;
         cur = cur.parentElement;
       }
       return el;
@@ -1038,11 +1126,71 @@
     const isPureCollapsibleAsciiWs = (s) => /^[ \t\r\n\f]+$/.test(s);
     const hasCollapsibleAsciiWs = (s) => /[ \t\r\n\f]/.test(s);
 
-    const getBlockContentWidth = (blockEl, bcs) => {
+    const parseScaleToken = (tok) => {
+      if (!tok) return NaN;
+      const v = parseFloat(tok);
+      if (!Number.isFinite(v)) return NaN;
+      return tok.endsWith('%') ? (v / 100.0) : v;
+    };
+    const getVisualTextScale = (el) => {
+      let cur = el;
+      let sx = slideCssToStageX;
+      let sy = slideCssToStageY;
+      while (cur && cur !== slide) {
+        const cs = getComputedStyle(cur);
+        // Per CSS Transforms spec, non-replaced inline / display:contents boxes are not transformable.
+        const isTransformable = cs.display !== 'inline' && cs.display !== 'contents';
+        if (isTransformable) {
+          const sc = (cs.scale || '').trim();
+          if (sc && sc !== 'none') {
+            const parts = sc.split(/\s+/);
+            const fx = Math.abs(parseScaleToken(parts[0]));
+            const fy = parts.length >= 2 ? Math.abs(parseScaleToken(parts[1])) : fx;
+            if (Number.isFinite(fx) && fx > 0) sx *= fx;
+            if (Number.isFinite(fy) && fy > 0) sy *= fy;
+          }
+          const t = cs.transform;
+          if (t && t !== 'none') {
+            const m2 = t.match(/^matrix\(([^)]+)\)$/);
+            if (m2) {
+              const p = m2[1].split(',').map((v) => parseFloat(v.trim()));
+              if (p.length === 6 && p.every(Number.isFinite)) {
+                const fx = Math.hypot(p[0], p[1]);
+                const fy = Math.hypot(p[2], p[3]);
+                if (fx > 0) sx *= fx;
+                if (fy > 0) sy *= fy;
+              }
+            } else {
+              const m3 = t.match(/^matrix3d\(([^)]+)\)$/);
+              if (m3) {
+                const p = m3[1].split(',').map((v) => parseFloat(v.trim()));
+                if (p.length === 16 && p.every(Number.isFinite)) {
+                  const fx = Math.hypot(p[0], p[1], p[2]);
+                  const fy = Math.hypot(p[4], p[5], p[6]);
+                  if (fx > 0) sx *= fx;
+                  if (fy > 0) sy *= fy;
+                }
+              }
+            }
+          }
+        }
+        cur = cur.parentElement;
+      }
+      return { sx, sy };
+    };
+
+    const getBlockContentWidth = (blockEl, bcs, isRotated = false) => {
       const padL = parseFloat(bcs.paddingLeft) || 0;
       const padR = parseFloat(bcs.paddingRight) || 0;
       const bL = parseFloat(bcs.borderLeftWidth) || 0;
       const bR = parseFloat(bcs.borderRightWidth) || 0;
+      if (isRotated) {
+        if (blockEl && blockEl.clientWidth > 0) {
+          const vs = getVisualTextScale(blockEl);
+          return Math.max(0, (blockEl.clientWidth - padL - padR) * vs.sx);
+        }
+        return 0;
+      }
       if (blockEl && typeof blockEl.getBoundingClientRect === 'function') {
         const br = toStageRect(blockEl.getBoundingClientRect());
         if (br.w > 0) {
@@ -1105,11 +1253,13 @@
           align = 'center';
         }
         const blockStackInfo = getStackingInfo(blockEl);
+        const rotationDeg = getVisualTextRotationDeg(blockEl);
         blockGroups.set(blockEl, {
           blockEl,
           align,
           direction,
-          blockWidth: getBlockContentWidth(blockEl, bcs),
+          rotationDeg,
+          blockWidth: getBlockContentWidth(blockEl, bcs, Math.abs(rotationDeg) > 0.5),
           stackPath: blockStackInfo.stackPath,
           stackInfo: blockStackInfo,
           domOrder: 100000 + (++blockSeq),
@@ -1118,61 +1268,10 @@
         });
       }
       const group = blockGroups.get(blockEl);
-
-      const parseScaleToken = (tok) => {
-        if (!tok) return NaN;
-        const v = parseFloat(tok);
-        if (!Number.isFinite(v)) return NaN;
-        return tok.endsWith('%') ? (v / 100.0) : v;
-      };
-      const getVisualTextScale = (el) => {
-        let cur = el;
-        let sx = slideCssToStageX;
-        let sy = slideCssToStageY;
-        while (cur && cur !== slide) {
-          const cs = getComputedStyle(cur);
-          // Per CSS Transforms spec, non-replaced inline / display:contents boxes are not transformable.
-          const isTransformable = cs.display !== 'inline' && cs.display !== 'contents';
-          if (isTransformable) {
-            const sc = (cs.scale || '').trim();
-            if (sc && sc !== 'none') {
-              const parts = sc.split(/\s+/);
-              const fx = Math.abs(parseScaleToken(parts[0]));
-              const fy = parts.length >= 2 ? Math.abs(parseScaleToken(parts[1])) : fx;
-              if (Number.isFinite(fx) && fx > 0) sx *= fx;
-              if (Number.isFinite(fy) && fy > 0) sy *= fy;
-            }
-            const t = cs.transform;
-            if (t && t !== 'none') {
-              const m2 = t.match(/^matrix\(([^)]+)\)$/);
-              if (m2) {
-                const p = m2[1].split(',').map((v) => parseFloat(v.trim()));
-                if (p.length === 6 && p.every(Number.isFinite)) {
-                  const fx = Math.hypot(p[0], p[1]);
-                  const fy = Math.hypot(p[2], p[3]);
-                  if (fx > 0) sx *= fx;
-                  if (fy > 0) sy *= fy;
-                }
-              } else {
-                const m3 = t.match(/^matrix3d\(([^)]+)\)$/);
-                if (m3) {
-                  const p = m3[1].split(',').map((v) => parseFloat(v.trim()));
-                  if (p.length === 16 && p.every(Number.isFinite)) {
-                    const fx = Math.hypot(p[0], p[1], p[2]);
-                    const fy = Math.hypot(p[4], p[5], p[6]);
-                    if (fx > 0) sx *= fx;
-                    if (fy > 0) sy *= fy;
-                  }
-                }
-              }
-            }
-          }
-          cur = cur.parentElement;
-        }
-        return { sx, sy };
-      };
       const visualScale = getVisualTextScale(parentEl);
       const fontSize = (parseFloat(pcs.fontSize) || 24.0) * visualScale.sy;
+      const parsedLh = parseFloat(pcs.lineHeight);
+      const lineHeightPx = Number.isFinite(parsedLh) && parsedLh > 0 ? parsedLh * visualScale.sy : (fontSize * 1.2);
       let fontWeight = parseInt(pcs.fontWeight, 10);
       if (Number.isNaN(fontWeight)) {
         fontWeight = pcs.fontWeight === 'bold' ? 700 : 400;
@@ -1190,6 +1289,7 @@
       const styleObj = {
         fontFamily: pcs.fontFamily,
         fontSize,
+        lineHeightPx,
         fontWeight,
         fontStyle: pcs.fontStyle,
         color: pcs.color,
@@ -1374,101 +1474,253 @@
       const chars = group.charItems;
       if (!chars.length) continue;
 
-      // Sort only minimally: preserve visual line grouping by Y
-      const visualLines = [];
-      for (const ci of chars) {
-        const cy = ci.rect.y + ci.rect.h * 0.5;
-        let targetLine = null;
-        for (const ln of visualLines) {
-          const tol = Math.max(ln.maxFs * 0.48, ci.style.fontSize * 0.48, 8.0);
-          if (Math.abs(cy - ln.centerY) <= tol) {
-            targetLine = ln;
-            break;
-          }
-        }
-        if (!targetLine) {
-          targetLine = {
-            centerY: cy,
-            maxFs: ci.style.fontSize,
-            chars: [],
-          };
-          visualLines.push(targetLine);
-        }
-        targetLine.chars.push(ci);
-        targetLine.maxFs = Math.max(targetLine.maxFs, ci.style.fontSize);
-        // Update running centerY slightly
-        targetLine.centerY = (targetLine.centerY * (targetLine.chars.length - 1) + cy) / targetLine.chars.length;
-      }
-
-      visualLines.sort((a, b) => a.centerY - b.centerY);
-
+      const rotDeg = Number(group.rotationDeg) || 0;
+      const isRotated = Math.abs(rotDeg) > 0.5;
       const outLines = [];
-      let prevLineMeta = null;
-      for (const ln of visualLines) {
-        // Trim leading/trailing collapsible ASCII spaces unless whitespace is preserved
-        const arr = ln.chars.slice();
-        let trimmedLead = false;
-        let trimmedTrail = false;
-        while (arr.length && arr[0].ch === ' ' && !arr[0].preservesSpaces) {
-          arr.shift();
-          trimmedLead = true;
-        }
-        while (arr.length && arr[arr.length - 1].ch === ' ' && !arr[arr.length - 1].preservesSpaces) {
-          arr.pop();
-          trimmedTrail = true;
-        }
-        if (!arr.length) continue;
 
-        const firstChar = arr[0];
-        const lastChar = arr[arr.length - 1];
+      if (isRotated) {
+        const theta = rotDeg * (Math.PI / 180.0);
+        const cosT = Math.cos(theta);
+        const sinT = Math.sin(theta);
+        const absCos = Math.abs(cosT);
+        const absSin = Math.abs(sinT);
+        const det = cosT * cosT - sinT * sinT;
 
-        // Merge contiguous characters sharing styleKey into runs
-        const runs = [];
-        let curRun = null;
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        for (const ci of arr) {
-          minX = Math.min(minX, ci.rect.x);
-          minY = Math.min(minY, ci.rect.y);
-          maxX = Math.max(maxX, ci.rect.x + ci.rect.w);
-          maxY = Math.max(maxY, ci.rect.y + ci.rect.h);
-          if (curRun && curRun._key === ci.style.styleKey) {
-            curRun.text += ci.ch;
+        const visualLines = [];
+        for (const ci of chars) {
+          const cx = ci.rect.x + ci.rect.w * 0.5;
+          const cy = ci.rect.y + ci.rect.h * 0.5;
+          const u = cx * cosT + cy * sinT;
+          const v = -cx * sinT + cy * cosT;
+          let locW;
+          let locH;
+          if (Math.abs(det) >= 0.25) {
+            locW = (ci.rect.w * absCos - ci.rect.h * absSin) / det;
+            locH = (ci.rect.h * absCos - ci.rect.w * absSin) / det;
           } else {
-            curRun = {
-              _key: ci.style.styleKey,
-              text: ci.ch,
-              fontFamily: ci.style.fontFamily,
-              fontSize: ci.style.fontSize,
-              fontWeight: ci.style.fontWeight,
-              fontStyle: ci.style.fontStyle,
-              color: ci.style.color,
-              opacity: ci.style.opacity,
-              letterSpacingPx: ci.style.letterSpacingPx,
+            const sumWH = (ci.rect.w + ci.rect.h) / Math.max(1e-6, absCos + absSin);
+            locH = Math.min(sumWH * 0.85, Math.max(ci.style.fontSize * 1.15, ci.style.lineHeightPx || ci.style.fontSize * 1.2));
+            locW = Math.max(ci.style.fontSize * 0.2, sumWH - locH);
+          }
+          if (!Number.isFinite(locW) || locW <= 0.5) locW = Math.max(1.0, ci.style.fontSize * 0.6);
+          if (!Number.isFinite(locH) || locH <= 0.5) locH = Math.max(1.0, ci.style.fontSize * 1.15);
+          const wrapped = { ci, u, v, locW, locH };
+
+          let targetLine = null;
+          for (const ln of visualLines) {
+            const tol = Math.max(ln.maxFs * 0.48, ci.style.fontSize * 0.48, 8.0);
+            if (Math.abs(v - ln.centerV) <= tol) {
+              targetLine = ln;
+              break;
+            }
+          }
+          if (!targetLine) {
+            targetLine = {
+              centerV: v,
+              maxFs: ci.style.fontSize,
+              items: [],
             };
-            runs.push(curRun);
+            visualLines.push(targetLine);
+          }
+          targetLine.items.push(wrapped);
+          targetLine.maxFs = Math.max(targetLine.maxFs, ci.style.fontSize);
+          targetLine.centerV = (targetLine.centerV * (targetLine.items.length - 1) + v) / targetLine.items.length;
+        }
+
+        visualLines.sort((a, b) => a.centerV - b.centerV);
+
+        const rawRotLines = [];
+        let prevLineMeta = null;
+        let blockMinU = Infinity, blockMinV = Infinity, blockMaxU = -Infinity, blockMaxV = -Infinity;
+        for (const ln of visualLines) {
+          const arr = ln.items.slice();
+          arr.sort((a, b) => (group.direction === 'rtl' ? (b.u - a.u) : (a.u - b.u)));
+          let trimmedLead = false;
+          let trimmedTrail = false;
+          while (arr.length && arr[0].ci.ch === ' ' && !arr[0].ci.preservesSpaces) {
+            arr.shift();
+            trimmedLead = true;
+          }
+          while (arr.length && arr[arr.length - 1].ci.ch === ' ' && !arr[arr.length - 1].ci.preservesSpaces) {
+            arr.pop();
+            trimmedTrail = true;
+          }
+          if (!arr.length) continue;
+
+          const firstChar = arr[0].ci;
+          const lastChar = arr[arr.length - 1].ci;
+          const runs = [];
+          let curRun = null;
+          let minU = Infinity, minV = Infinity, maxU = -Infinity, maxV = -Infinity;
+          let screenMinX = Infinity, screenMinY = Infinity, screenMaxX = -Infinity, screenMaxY = -Infinity;
+          for (const itemW of arr) {
+            const ci = itemW.ci;
+            minU = Math.min(minU, itemW.u - itemW.locW * 0.5);
+            maxU = Math.max(maxU, itemW.u + itemW.locW * 0.5);
+            minV = Math.min(minV, itemW.v - itemW.locH * 0.5);
+            maxV = Math.max(maxV, itemW.v + itemW.locH * 0.5);
+            screenMinX = Math.min(screenMinX, ci.rect.x);
+            screenMinY = Math.min(screenMinY, ci.rect.y);
+            screenMaxX = Math.max(screenMaxX, ci.rect.x + ci.rect.w);
+            screenMaxY = Math.max(screenMaxY, ci.rect.y + ci.rect.h);
+            if (curRun && curRun._key === ci.style.styleKey) {
+              curRun.text += ci.ch;
+            } else {
+              curRun = {
+                _key: ci.style.styleKey,
+                text: ci.ch,
+                fontFamily: ci.style.fontFamily,
+                fontSize: ci.style.fontSize,
+                fontWeight: ci.style.fontWeight,
+                fontStyle: ci.style.fontStyle,
+                color: ci.style.color,
+                opacity: ci.style.opacity,
+                letterSpacingPx: ci.style.letterSpacingPx,
+              };
+              runs.push(curRun);
+            }
+          }
+          for (const r of runs) delete r._key;
+          const screenRect = {
+            x: screenMinX,
+            y: screenMinY,
+            w: Math.max(1, screenMaxX - screenMinX),
+            h: Math.max(1, screenMaxY - screenMinY),
+          };
+          if (!isVisibleRect(screenRect)) continue;
+          blockMinU = Math.min(blockMinU, minU);
+          blockMaxU = Math.max(blockMaxU, maxU);
+          blockMinV = Math.min(blockMinV, minV);
+          blockMaxV = Math.max(blockMaxV, maxV);
+          const rotLineEntry = { minU, maxU, minV, maxV, runs };
+          if (rawRotLines.length > 0 && prevLineMeta) {
+            rotLineEntry.joinFromPrev = computeJoinFromPrev(
+              prevLineMeta.lastChar,
+              firstChar,
+              prevLineMeta.trimmedTrail,
+              trimmedLead,
+              group.blockEl
+            );
+          }
+          rawRotLines.push(rotLineEntry);
+          prevLineMeta = { lastChar, trimmedTrail };
+        }
+
+        if (rawRotLines.length) {
+          const blockMidU = (blockMinU + blockMaxU) * 0.5;
+          const blockMidV = (blockMinV + blockMaxV) * 0.5;
+          const blockStageCx = blockMidU * cosT - blockMidV * sinT;
+          const blockStageCy = blockMidU * sinT + blockMidV * cosT;
+          for (const rl of rawRotLines) {
+            const lineObj = {
+              x: Math.round((blockStageCx + (rl.minU - blockMidU)) * 100) / 100,
+              y: Math.round((blockStageCy + (rl.minV - blockMidV)) * 100) / 100,
+              w: Math.round(Math.max(1, rl.maxU - rl.minU) * 100) / 100,
+              h: Math.round(Math.max(1, rl.maxV - rl.minV) * 100) / 100,
+              runs: rl.runs,
+            };
+            if (rl.joinFromPrev !== undefined) {
+              lineObj.joinFromPrev = rl.joinFromPrev;
+            }
+            outLines.push(lineObj);
           }
         }
-        for (const r of runs) delete r._key;
-        const lineRect = { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
-        if (!isVisibleRect(lineRect)) continue;
-        const lineObj = {
-          x: lineRect.x,
-          y: lineRect.y,
-          w: lineRect.w,
-          h: lineRect.h,
-          runs,
-        };
-        if (outLines.length > 0 && prevLineMeta) {
-          lineObj.joinFromPrev = computeJoinFromPrev(
-            prevLineMeta.lastChar,
-            firstChar,
-            prevLineMeta.trimmedTrail,
-            trimmedLead,
-            group.blockEl
-          );
+      } else {
+        // 0° text path: preserve original visual line grouping & geometry unchanged
+        const visualLines = [];
+        for (const ci of chars) {
+          const cy = ci.rect.y + ci.rect.h * 0.5;
+          let targetLine = null;
+          for (const ln of visualLines) {
+            const tol = Math.max(ln.maxFs * 0.48, ci.style.fontSize * 0.48, 8.0);
+            if (Math.abs(cy - ln.centerY) <= tol) {
+              targetLine = ln;
+              break;
+            }
+          }
+          if (!targetLine) {
+            targetLine = {
+              centerY: cy,
+              maxFs: ci.style.fontSize,
+              chars: [],
+            };
+            visualLines.push(targetLine);
+          }
+          targetLine.chars.push(ci);
+          targetLine.maxFs = Math.max(targetLine.maxFs, ci.style.fontSize);
+          // Update running centerY slightly
+          targetLine.centerY = (targetLine.centerY * (targetLine.chars.length - 1) + cy) / targetLine.chars.length;
         }
-        outLines.push(lineObj);
-        prevLineMeta = { lastChar, trimmedTrail };
+
+        visualLines.sort((a, b) => a.centerY - b.centerY);
+
+        let prevLineMeta = null;
+        for (const ln of visualLines) {
+          // Trim leading/trailing collapsible ASCII spaces unless whitespace is preserved
+          const arr = ln.chars.slice();
+          let trimmedLead = false;
+          let trimmedTrail = false;
+          while (arr.length && arr[0].ch === ' ' && !arr[0].preservesSpaces) {
+            arr.shift();
+            trimmedLead = true;
+          }
+          while (arr.length && arr[arr.length - 1].ch === ' ' && !arr[arr.length - 1].preservesSpaces) {
+            arr.pop();
+            trimmedTrail = true;
+          }
+          if (!arr.length) continue;
+
+          const firstChar = arr[0];
+          const lastChar = arr[arr.length - 1];
+
+          // Merge contiguous characters sharing styleKey into runs
+          const runs = [];
+          let curRun = null;
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (const ci of arr) {
+            minX = Math.min(minX, ci.rect.x);
+            minY = Math.min(minY, ci.rect.y);
+            maxX = Math.max(maxX, ci.rect.x + ci.rect.w);
+            maxY = Math.max(maxY, ci.rect.y + ci.rect.h);
+            if (curRun && curRun._key === ci.style.styleKey) {
+              curRun.text += ci.ch;
+            } else {
+              curRun = {
+                _key: ci.style.styleKey,
+                text: ci.ch,
+                fontFamily: ci.style.fontFamily,
+                fontSize: ci.style.fontSize,
+                fontWeight: ci.style.fontWeight,
+                fontStyle: ci.style.fontStyle,
+                color: ci.style.color,
+                opacity: ci.style.opacity,
+                letterSpacingPx: ci.style.letterSpacingPx,
+              };
+              runs.push(curRun);
+            }
+          }
+          for (const r of runs) delete r._key;
+          const lineRect = { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
+          if (!isVisibleRect(lineRect)) continue;
+          const lineObj = {
+            x: lineRect.x,
+            y: lineRect.y,
+            w: lineRect.w,
+            h: lineRect.h,
+            runs,
+          };
+          if (outLines.length > 0 && prevLineMeta) {
+            lineObj.joinFromPrev = computeJoinFromPrev(
+              prevLineMeta.lastChar,
+              firstChar,
+              prevLineMeta.trimmedTrail,
+              trimmedLead,
+              group.blockEl
+            );
+          }
+          outLines.push(lineObj);
+          prevLineMeta = { lastChar, trimmedTrail };
+        }
       }
 
       if (outLines.length) {
@@ -1483,6 +1735,9 @@
         };
         if (group.blockWidth > 0) {
           textItem.blockWidth = Math.round(group.blockWidth * 100) / 100;
+        }
+        if (isRotated) {
+          textItem.rotationDeg = rotDeg;
         }
         pushItem(textItem, group.stackInfo);
       }
@@ -1587,25 +1842,29 @@
           const imgOpacity = typeof item.opacity === 'number' ? item.opacity : 1.0;
           if (item.needsCapture || imgOpacity < 0.99 || hasBgPic) {
             if (item.captureId) {
-              captureRequests.push({
+              const capReq = {
                 captureId: item.captureId,
                 kind: hasBgPic ? 'slide_bg_with_bottom_img' : 'img',
                 slideIdx,
                 rect: item.rect,
                 hideChildren: false,
-              });
+              };
+              if (item.isSvg) capReq.isSvg = true;
+              captureRequests.push(capReq);
             }
           }
           hasBgPic = true;
         } else {
           if (item.needsCapture && item.captureId) {
-            captureRequests.push({
+            const capReq = {
               captureId: item.captureId,
               kind: 'img',
               slideIdx,
               rect: item.rect,
               hideChildren: false,
-            });
+            };
+            if (item.isSvg) capReq.isSvg = true;
+            captureRequests.push(capReq);
           }
           fgCount++;
         }

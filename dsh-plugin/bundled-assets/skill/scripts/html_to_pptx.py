@@ -758,12 +758,35 @@ def _set_run_letter_spacing_px(run: Any, ls_px: float) -> None:
     run._r.get_or_add_rPr().set("spc", str(spc))
 
 
+# Midline punctuation that PowerPoint maps to <a:latin> by default (causing baseline drop
+# in Latin fonts instead of vertical centering in CJK/East Asian fonts).
+_EA_MIDLINE_PUNCT_RE = re.compile(r"([\u00b7\u2014\u2022\u2026]+)")
+
+
+def _split_ea_midline_punct_segments(text: str) -> list[tuple[str, bool]]:
+    """Split a run into (segment, use_ea_for_latin) tuples so only midline punctuation
+    (`·`, `—`, `•`, `…`) switches <a:latin> to the East Asian typeface without polluting
+    adjacent Latin letters or digits in the same run.
+    """
+    if not text:
+        return []
+    if not _EA_MIDLINE_PUNCT_RE.search(text):
+        return [(text, False)]
+    out: list[tuple[str, bool]] = []
+    for part in _EA_MIDLINE_PUNCT_RE.split(text):
+        if not part:
+            continue
+        out.append((part, bool(_EA_MIDLINE_PUNCT_RE.fullmatch(part))))
+    return out
+
+
 def _run_style_signature(run_data: dict[str, Any]) -> tuple[Any, ...]:
     return (
         str(run_data.get("fontFamily", "")),
         round(float(run_data.get("fontSize", 24.0)), 2),
         int(run_data.get("fontWeight", 400)),
         str(run_data.get("fontStyle", "normal")).lower(),
+        bool(run_data.get("underline")),
         str(run_data.get("color", "")),
         round(float(run_data.get("opacity", 1.0)), 3),
         round(float(run_data.get("letterSpacingPx", 0.0)), 2),
@@ -849,6 +872,20 @@ def add_native_textbox(
             bw_val = 0.0
         if math.isfinite(bw_val) and bw_val > 0.0:
             block_w = bw_val
+
+    # Defensively parse optional CSS rotationDeg (preserve 0° path unchanged when absent or <= 0.5°)
+    raw_rot = tb.get("rotationDeg")
+    rot_deg = 0.0
+    if isinstance(raw_rot, (int, float)) and not isinstance(raw_rot, bool):
+        try:
+            rv = float(raw_rot)
+        except (TypeError, ValueError, OverflowError):
+            rv = 0.0
+        if math.isfinite(rv):
+            mod_rot = rv % 360.0
+            if mod_rot > 0.5 and (360.0 - mod_rot) > 0.5:
+                rot_deg = rv
+    is_rotated = abs(rot_deg) > 0.5
 
     # Group visual lines into logical paragraphs when reflow mode is enabled and metadata exists
     use_reflow = (
@@ -939,7 +976,7 @@ def add_native_textbox(
             box_x = min_x
             box_w = raw_w + pad_w
 
-    if has_heavy_run or has_soft_wrapped_para:
+    if (has_heavy_run or has_soft_wrapped_para) and not is_rotated:
         max_canvas_w = max(1.0, float(canvas_w))
         # Only clamp padding expansion against [min(0, min_x), max(canvas_w, max_x)]
         # so intentionally off-slide text preserves its exact center-x / anchor.
@@ -1042,12 +1079,33 @@ def add_native_textbox(
         if line0_h > step0:
             y_nudge += min(max_fs * 0.22, (line0_h - step0) * 0.45)
 
+    if is_rotated:
+        y_nudge = 0.0
+        cx0 = (min_x + max_x) * 0.5
+        cy0 = (min_y + max_y) * 0.5
+        box_cx_unrot = box_x + box_w * 0.5
+        box_cy_unrot = min_y + box_h * 0.5
+        du = box_cx_unrot - cx0
+        dv = box_cy_unrot - cy0
+        theta = math.radians(rot_deg)
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        final_cx = cx0 + du * cos_t - dv * sin_t
+        final_cy = cy0 + du * sin_t + dv * cos_t
+        place_x = final_cx - box_w * 0.5
+        place_y = final_cy - box_h * 0.5
+    else:
+        place_x = box_x
+        place_y = min_y + y_nudge
+
     box = slide.shapes.add_textbox(
-        px_emu(box_x),
-        px_emu(min_y + y_nudge),
+        px_emu(place_x),
+        px_emu(place_y),
         max(1, px_emu(box_w)),
         max(1, px_emu(box_h)),
     )
+    if is_rotated:
+        box.rotation = rot_deg % 360.0
     tf = box.text_frame
     tf.clear()
     tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
@@ -1071,28 +1129,34 @@ def add_native_textbox(
             txt = run_data.get("text", "")
             if not txt:
                 continue
-            run = p.add_run()
-            run.text = txt
             fs_px = float(run_data.get("fontSize", 24.0))
             fw = int(run_data.get("fontWeight", 400))
             latin, ea, is_bold = map_fonts(run_data.get("fontFamily", ""), fw, font_profile=font_profile)
-            run.font.name = latin
-            _set_run_fonts(run, latin, ea)
-            run.font.size = px_pt(fs_px)
-            run.font.bold = is_bold
-            run.font.italic = str(run_data.get("fontStyle", "normal")).lower() in ("italic", "oblique")
-
+            is_italic = str(run_data.get("fontStyle", "normal")).lower() in ("italic", "oblique")
+            is_underline = bool(run_data.get("underline"))
             parsed = parse_css_color(run_data.get("color"))
             eff_alpha = float(run_data.get("opacity", 1.0))
-            if parsed:
-                rgb, col_a = parsed
-                run.font.color.rgb = rgb
-                final_a = col_a * eff_alpha
-                if final_a < 0.999:
-                    _attach_alpha(run._r.get_or_add_rPr(), final_a)
-
             ls_px = float(run_data.get("letterSpacingPx", 0.0))
-            _set_run_letter_spacing_px(run, ls_px)
+            for seg_txt, use_ea_latin in _split_ea_midline_punct_segments(txt):
+                run = p.add_run()
+                run.text = seg_txt
+                seg_latin = ea if (use_ea_latin and ea) else latin
+                run.font.name = seg_latin
+                _set_run_fonts(run, seg_latin, ea)
+                run.font.size = px_pt(fs_px)
+                run.font.bold = is_bold
+                run.font.italic = is_italic
+                if is_underline:
+                    run.font.underline = True
+
+                if parsed:
+                    rgb, col_a = parsed
+                    run.font.color.rgb = rgb
+                    final_a = col_a * eff_alpha
+                    if final_a < 0.999:
+                        _attach_alpha(run._r.get_or_add_rPr(), final_a)
+
+                _set_run_letter_spacing_px(run, ls_px)
 
     return box
 
@@ -1459,28 +1523,32 @@ def _emit_table_item(slide: Any, item: dict[str, Any], *, font_profile: str = "a
             color_parsed = parse_css_color(cell_data.get("color"))
             ls_px = float(cell_data.get("letterSpacingPx") or 0.0)
 
+            is_cell_italic = str(cell_data.get("fontStyle") or "").lower() in ("italic", "oblique")
+            is_cell_underline = bool(cell_data.get("underline"))
             lines = text_val.splitlines() or [""]
             for l_idx, line_txt in enumerate(lines):
                 p = tf.paragraphs[0] if l_idx == 0 else tf.add_paragraph()
                 p.alignment = p_align
                 p.space_before = Pt(0)
                 p.space_after = Pt(0)
-                run = p.add_run()
-                run.text = line_txt
-                run.font.size = Pt(max(6.0, font_size * PT_PER_PX))
-                run.font.bold = is_bold
-                run.font.italic = str(cell_data.get("fontStyle") or "") in ("italic", "oblique")
-                run.font.name = latin_tf
-                _set_run_fonts(run, latin_tf, ea_tf)
-                _set_run_letter_spacing_px(run, ls_px)
-                if color_parsed:
-                    run.font.color.rgb = color_parsed[0]
-                    alpha_val = color_parsed[1] * eff_op
-                    if alpha_val < 0.995:
-                        r_pr = run._r.get_or_add_rPr()
-                        sf = r_pr.find(qn("a:solidFill"))
-                        if sf is not None:
-                            _attach_alpha(sf, alpha_val)
+                segments = _split_ea_midline_punct_segments(line_txt) or [("", False)]
+                for seg_txt, use_ea_latin in segments:
+                    run = p.add_run()
+                    run.text = seg_txt
+                    seg_latin = ea_tf if (use_ea_latin and ea_tf) else latin_tf
+                    run.font.size = Pt(max(6.0, font_size * PT_PER_PX))
+                    run.font.bold = is_bold
+                    run.font.italic = is_cell_italic
+                    if is_cell_underline:
+                        run.font.underline = True
+                    run.font.name = seg_latin
+                    _set_run_fonts(run, seg_latin, ea_tf)
+                    _set_run_letter_spacing_px(run, ls_px)
+                    if color_parsed:
+                        run.font.color.rgb = color_parsed[0]
+                        alpha_val = color_parsed[1] * eff_op
+                        if alpha_val < 0.995:
+                            _attach_alpha(run._r.get_or_add_rPr(), alpha_val)
             c_cursor += c_span
 
     return tbl_shape
@@ -2278,6 +2346,48 @@ def audit_pptx_timing_xml(pptx_path: Path) -> list[str]:
     return issues
 
 
+def _shape_aabb_emu(shape: Any) -> tuple[float, float, float, float] | None:
+    left = getattr(shape, "left", None)
+    top = getattr(shape, "top", None)
+    width = getattr(shape, "width", None)
+    height = getattr(shape, "height", None)
+    if left is None or top is None or width is None or height is None:
+        return None
+    x, y, w, h = float(left), float(top), float(width), float(height)
+    if w <= 0.0 or h <= 0.0:
+        return None
+    rot = float(getattr(shape, "rotation", 0.0) or 0.0) % 360.0
+    if rot <= 0.5 or (360.0 - rot) <= 0.5:
+        return (x, y, x + w, y + h)
+    cx = x + w * 0.5
+    cy = y + h * 0.5
+    hw = w * 0.5
+    hh = h * 0.5
+    rad = math.radians(rot)
+    c = abs(math.cos(rad))
+    s = abs(math.sin(rad))
+    ex = hw * c + hh * s
+    ey = hw * s + hh * c
+    return (cx - ex, cy - ey, cx + ex, cy + ey)
+
+
+def _shape_solid_fill_alpha(shape: Any) -> float | None:
+    """Return solid fill opacity in [0.0, 1.0] when shape has an explicit <a:solidFill>, else None."""
+    sp_pr = shape._element.find(qn("p:spPr"))
+    if sp_pr is None:
+        return None
+    solid_fill = sp_pr.find(qn("a:solidFill"))
+    if solid_fill is None:
+        return None
+    for child in solid_fill:
+        alpha_el = child.find(qn("a:alpha"))
+        if alpha_el is not None:
+            raw_val = (alpha_el.get("val") or "").strip()
+            if raw_val.isdigit():
+                return max(0.0, min(1.0, int(raw_val) / 100_000.0))
+    return 1.0
+
+
 def audit_compiled_pptx(
     pptx_path: Path,
     expected_slides: int | None = None,
@@ -2285,9 +2395,10 @@ def audit_compiled_pptx(
     expected_h_emu: int | None = None,
 ) -> dict[str, Any]:
     if not pptx_path.is_file():
-        return {"ok": False, "issues": [f"Missing PPTX file: {pptx_path}"]}
+        return {"ok": False, "issues": [f"Missing PPTX file: {pptx_path}"], "alignment_warnings": []}
     prs = Presentation(str(pptx_path))
     issues: list[str] = []
+    alignment_warnings: list[dict[str, Any]] = []
 
     if expected_w_emu is not None and expected_h_emu is not None:
         if prs.slide_width != expected_w_emu or prs.slide_height != expected_h_emu:
@@ -2318,8 +2429,10 @@ def audit_compiled_pptx(
         table_text_cells = 0
         fonts: set[str] = set()
         samples: list[str] = []
+        slide_text_boxes: list[dict[str, Any]] = []
+        slide_opaque_shapes: list[dict[str, Any]] = []
 
-        for shape in slide.shapes:
+        for z_idx, shape in enumerate(slide.shapes):
             if shape.has_table:
                 tables_count += 1
                 for row in shape.table.rows:
@@ -2339,6 +2452,36 @@ def audit_compiled_pptx(
                     text_boxes_count += 1
                     if len(samples) < 6:
                         samples.append(txt.replace("\n", " / ")[:60])
+                    tx_body = shape._element.find(qn("p:txBody"))
+                    body_pr = tx_body.find(qn("a:bodyPr")) if tx_body is not None else None
+                    if body_pr is not None and (body_pr.get("wrap") or "").strip().lower() == "none":
+                        has_ctr_para = any(
+                            p_pr is not None and (p_pr.get("algn") or "").strip().lower() == "ctr"
+                            for p_pr in (para._p.find(qn("a:pPr")) for para in shape.text_frame.paragraphs)
+                        )
+                        if has_ctr_para:
+                            alignment_warnings.append(
+                                {
+                                    "slide": idx,
+                                    "kind": "wrap_none_centered",
+                                    "shape_id": int(shape.shape_id),
+                                    "text": txt.replace("\n", " / ")[:80],
+                                    "message": (
+                                        f"Slide {idx}: centered textbox #{shape.shape_id} "
+                                        f"({txt.replace(chr(10), ' / ')[:40]!r}) uses wrap='none' with algn='ctr'"
+                                    ),
+                                }
+                            )
+                    tb_aabb = _shape_aabb_emu(shape)
+                    if tb_aabb is not None:
+                        slide_text_boxes.append(
+                            {
+                                "z_idx": z_idx,
+                                "shape_id": int(shape.shape_id),
+                                "aabb": tb_aabb,
+                                "text": txt.replace("\n", " / ")[:80],
+                            }
+                        )
                 for para in shape.text_frame.paragraphs:
                     for run in para.runs:
                         if run.font and run.font.name:
@@ -2352,6 +2495,51 @@ def audit_compiled_pptx(
                 pictures_count += 1
             elif shape.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE:
                 auto_shapes_count += 1
+                solid_alpha = _shape_solid_fill_alpha(shape)
+                if solid_alpha is not None and solid_alpha >= 0.70:
+                    occ_aabb = _shape_aabb_emu(shape)
+                    if occ_aabb is not None:
+                        occ_w_px = (occ_aabb[2] - occ_aabb[0]) / EMU_PER_PX
+                        occ_h_px = (occ_aabb[3] - occ_aabb[1]) / EMU_PER_PX
+                        if occ_w_px > 6.0 and occ_h_px > 6.0:
+                            slide_opaque_shapes.append(
+                                {
+                                    "z_idx": z_idx,
+                                    "shape_id": int(shape.shape_id),
+                                    "aabb": occ_aabb,
+                                    "alpha": solid_alpha,
+                                }
+                            )
+
+        for tb_info in slide_text_boxes:
+            tx1, ty1, tx2, ty2 = tb_info["aabb"]
+            tb_area = max(1.0, (tx2 - tx1) * (ty2 - ty1))
+            for occ_info in slide_opaque_shapes:
+                if occ_info["z_idx"] <= tb_info["z_idx"] or occ_info["shape_id"] == tb_info["shape_id"]:
+                    continue
+                ox1, oy1, ox2, oy2 = occ_info["aabb"]
+                iw = min(tx2, ox2) - max(tx1, ox1)
+                ih = min(ty2, oy2) - max(ty1, oy1)
+                if iw <= 0.0 or ih <= 0.0:
+                    continue
+                iw_px = iw / EMU_PER_PX
+                ih_px = ih / EMU_PER_PX
+                overlap_ratio = (iw * ih) / tb_area
+                if iw_px >= 8.0 and ih_px >= 8.0 and overlap_ratio >= 0.25:
+                    alignment_warnings.append(
+                        {
+                            "slide": idx,
+                            "kind": "filled_occlusion",
+                            "shape_id": tb_info["shape_id"],
+                            "occluder_shape_id": occ_info["shape_id"],
+                            "overlap_ratio": round(overlap_ratio, 3),
+                            "text": tb_info["text"],
+                            "message": (
+                                f"Slide {idx}: opaque shape #{occ_info['shape_id']} occludes "
+                                f"{overlap_ratio:.0%} of textbox #{tb_info['shape_id']} ({tb_info['text'][:40]!r})"
+                            ),
+                        }
+                    )
 
         if (text_boxes_count + table_text_cells) < 1:
             issues.append(f"Slide {idx}: only {text_boxes_count} editable text boxes and {table_text_cells} table cells (expected >= 1)")
@@ -2403,6 +2591,7 @@ def audit_compiled_pptx(
         "dimensions_in": [round(prs.slide_width.inches, 4), round(prs.slide_height.inches, 4)],
         "slide_count": len(prs.slides),
         "issues": issues,
+        "alignment_warnings": alignment_warnings,
         "slides": slides_info,
     }
 
@@ -2494,27 +2683,29 @@ def extract_slide_capture_requests(
             if is_full_bleed_bottom:
                 img_opacity = float(item.get("opacity", 1.0))
                 if (item.get("needsCapture") or img_opacity < 0.99 or has_bg_pic) and cid:
-                    requests_out.append(
-                        {
-                            "captureId": str(cid),
-                            "kind": "slide_bg_with_bottom_img" if has_bg_pic else "img",
-                            "slideIdx": slide_idx,
-                            "rect": r,
-                            "hideChildren": False,
-                        }
-                    )
+                    req_entry = {
+                        "captureId": str(cid),
+                        "kind": "slide_bg_with_bottom_img" if has_bg_pic else "img",
+                        "slideIdx": slide_idx,
+                        "rect": r,
+                        "hideChildren": False,
+                    }
+                    if item.get("isSvg"):
+                        req_entry["isSvg"] = True
+                    requests_out.append(req_entry)
                 has_bg_pic = True
             else:
                 if item.get("needsCapture") and cid:
-                    requests_out.append(
-                        {
-                            "captureId": str(cid),
-                            "kind": "img",
-                            "slideIdx": slide_idx,
-                            "rect": r,
-                            "hideChildren": False,
-                        }
-                    )
+                    req_entry = {
+                        "captureId": str(cid),
+                        "kind": "img",
+                        "slideIdx": slide_idx,
+                        "rect": r,
+                        "hideChildren": False,
+                    }
+                    if item.get("isSvg"):
+                        req_entry["isSvg"] = True
+                    requests_out.append(req_entry)
                 fg_count += 1
         else:
             fg_count += 1
@@ -2584,9 +2775,21 @@ def validate_slide_manifest(
                         raise ValueError(
                             f"Slide #{idx} text item #{item_idx} has invalid 'direction': {direction!r} (expected 'ltr' or 'rtl')"
                         )
+                item_rot_deg = 0.0
+                if "rotationDeg" in item and item["rotationDeg"] is not None:
+                    rot_deg = item["rotationDeg"]
+                    if not _is_finite_num(rot_deg):
+                        raise ValueError(
+                            f"Slide #{idx} text item #{item_idx} has invalid 'rotationDeg': {rot_deg!r} (expected finite number)"
+                        )
+                    rot_val = float(rot_deg)
+                    mod_rot = rot_val % 360.0
+                    if mod_rot > 0.5 and (360.0 - mod_rot) > 0.5:
+                        item_rot_deg = rot_val
                 lines = item.get("lines")
                 if not isinstance(lines, list) or len(lines) == 0:
                     raise ValueError(f"Slide #{idx} text item #{item_idx} must have non-empty 'lines'")
+                parsed_line_rects: list[tuple[float, float, float, float]] = []
                 for ln in lines:
                     if not isinstance(ln, dict):
                         raise ValueError(f"Slide #{idx} text line must be an object")
@@ -2602,27 +2805,62 @@ def validate_slide_manifest(
                     lx, ly, lw, lh = float(ln["x"]), float(ln["y"]), float(ln["w"]), float(ln["h"])
                     if lw <= 0 or lh <= 0:
                         raise ValueError(f"Slide #{idx} text line has non-positive size: {lw}x{lh}")
-                    if check_sanity and (
-                        lx + lw <= 0
-                        or lx >= canvas_w
-                        or ly + lh <= 0
-                        or ly >= canvas_h
-                        or lx < -canvas_w * 0.5
-                        or ly < -canvas_h * 0.5
-                        or lx + lw > canvas_w * 1.5
-                        or ly + lh > canvas_h * 1.5
-                    ):
-                        raise ValueError(
-                            f"Sanity check failed on slide #{idx}: text line box ({lx},{ly},{lw},{lh}) outside canvas {canvas_w}x{canvas_h}"
-                        )
+                    parsed_line_rects.append((lx, ly, lw, lh))
                     runs = ln.get("runs")
                     if not isinstance(runs, list) or len(runs) == 0:
                         raise ValueError(f"Slide #{idx} text line must have non-empty 'runs'")
                     if any(isinstance(r, dict) and str(r.get("text") or "").strip() for r in runs):
                         text_item_count += 1
+                if check_sanity and parsed_line_rects:
+                    if abs(item_rot_deg) > 0.5:
+                        blk_cx = (
+                            min(r[0] for r in parsed_line_rects)
+                            + max(r[0] + r[2] for r in parsed_line_rects)
+                        ) * 0.5
+                        blk_cy = (
+                            min(r[1] for r in parsed_line_rects)
+                            + max(r[1] + r[3] for r in parsed_line_rects)
+                        ) * 0.5
+                        theta = math.radians(item_rot_deg)
+                        cos_t = math.cos(theta)
+                        sin_t = math.sin(theta)
+                        sanity_rects: list[tuple[float, float, float, float]] = []
+                        for lx, ly, lw, lh in parsed_line_rects:
+                            corners = (
+                                (lx - blk_cx, ly - blk_cy),
+                                (lx + lw - blk_cx, ly - blk_cy),
+                                (lx + lw - blk_cx, ly + lh - blk_cy),
+                                (lx - blk_cx, ly + lh - blk_cy),
+                            )
+                            sxs = [blk_cx + dx * cos_t - dy * sin_t for dx, dy in corners]
+                            sys_ = [blk_cy + dx * sin_t + dy * cos_t for dx, dy in corners]
+                            min_sx, max_sx = min(sxs), max(sxs)
+                            min_sy, max_sy = min(sys_), max(sys_)
+                            sanity_rects.append((min_sx, min_sy, max_sx - min_sx, max_sy - min_sy))
+                    else:
+                        sanity_rects = parsed_line_rects
+                    for sx, sy, sw, sh in sanity_rects:
+                        if (
+                            sx + sw <= 0
+                            or sx >= canvas_w
+                            or sy + sh <= 0
+                            or sy >= canvas_h
+                            or sx < -canvas_w * 0.5
+                            or sy < -canvas_h * 0.5
+                            or sx + sw > canvas_w * 1.5
+                            or sy + sh > canvas_h * 1.5
+                        ):
+                            raise ValueError(
+                                f"Sanity check failed on slide #{idx}: text line box ({sx},{sy},{sw},{sh}) outside canvas {canvas_w}x{canvas_h}"
+                            )
             else:
                 if kind == "table":
                     text_item_count += 1
+                if kind == "img" and "isSvg" in item and item["isSvg"] is not None:
+                    if not isinstance(item["isSvg"], bool):
+                        raise ValueError(
+                            f"Slide #{idx} img item #{item_idx} has invalid 'isSvg': {item['isSvg']!r} (expected boolean)"
+                        )
                 rect = item.get("rect")
                 if not isinstance(rect, dict):
                     raise ValueError(f"Slide #{idx} {kind} item #{item_idx} must have a 'rect' object")
@@ -3015,6 +3253,7 @@ def _build_slide_from_extracted(
     resolver: _ManifestAssetResolver,
     prev_morph_ids: set[str],
     page: Any = None,
+    svg_page: Any = None,
     font_profile: str = "auto",
     wrap_mode: str = "reflow",
     speaker_note: str | None = None,
@@ -3255,11 +3494,18 @@ def _build_slide_from_extracted(
                     out_png = resolver.resolve_capture(f"{cid}-bg") or resolver.resolve_capture(cid)
                     if out_png is None and page is not None:
                         cand_png = tmp_dir / f"{cid}-bg.png"
+                        cap_page = svg_page if (item.get("isSvg") and svg_page is not None) else page
                         captured = (
-                            _capture_slide_bg_with_bottom_img(page, s_idx, cid, cand_png)
+                            _capture_slide_bg_with_bottom_img(cap_page, s_idx, cid, cand_png)
                             if has_picture_bg
-                            else _capture_element_png(page, s_idx, cid, cand_png, hide_children=False)
+                            else _capture_element_png(cap_page, s_idx, cid, cand_png, hide_children=False)
                         )
+                        if not captured and cap_page is not page:
+                            captured = (
+                                _capture_slide_bg_with_bottom_img(page, s_idx, cid, cand_png)
+                                if has_picture_bg
+                                else _capture_element_png(page, s_idx, cid, cand_png, hide_children=False)
+                            )
                         if captured:
                             out_png = cand_png
                     if out_png is not None and out_png.is_file():
@@ -3282,7 +3528,11 @@ def _build_slide_from_extracted(
                 out_png = resolver.resolve_capture(cid)
                 if out_png is None and page is not None:
                     cand_png = tmp_dir / f"{cid}.png"
-                    if _capture_element_png(page, s_idx, cid, cand_png, hide_children=False):
+                    cap_page = svg_page if (item.get("isSvg") and svg_page is not None) else page
+                    captured = _capture_element_png(cap_page, s_idx, cid, cand_png, hide_children=False)
+                    if not captured and cap_page is not page:
+                        captured = _capture_element_png(page, s_idx, cid, cand_png, hide_children=False)
+                    if captured:
                         out_png = cand_png
                 if out_png is not None and out_png.is_file():
                     cx = max(0.0, x)
@@ -4160,33 +4410,73 @@ def compile_html_to_pptx(
                 )
 
                 prev_morph_ids: set[str] = set()
+                hires_context: Any = None
+                hires_page: Any = None
 
-                for s_idx in range(1, slide_count + 1):
-                    if s_idx > 1:
-                        page.goto(f"{base_url}?slide={s_idx}", wait_until="domcontentloaded", timeout=20000)
-                    page.evaluate(_WAIT_FOR_SLIDE_READY_JS, s_idx)
-                    page.wait_for_timeout(150)
+                try:
+                    for s_idx in range(1, slide_count + 1):
+                        if s_idx > 1:
+                            page.goto(f"{base_url}?slide={s_idx}", wait_until="domcontentloaded", timeout=20000)
+                        page.evaluate(_WAIT_FOR_SLIDE_READY_JS, s_idx)
+                        page.wait_for_timeout(150)
 
-                    extracted = page.evaluate(_get_extract_slide_dom_js(), [s_idx, canvas_w, canvas_h])
-                    stats, prev_morph_ids = _build_slide_from_extracted(
-                        prs,
-                        blank_layout,
-                        s_idx,
-                        extracted,
-                        canvas_w=canvas_w,
-                        canvas_h=canvas_h,
-                        tmp_dir=tmp_dir,
-                        resolver=resolver,
-                        prev_morph_ids=prev_morph_ids,
-                        page=page,
-                        font_profile=font_profile,
-                        wrap_mode=wrap_mode,
-                        speaker_note=notes_map.get(s_idx),
-                    )
-                    per_slide_stats.append(stats)
-
-                context.close()
-                browser.close()
+                        extracted = page.evaluate(_get_extract_slide_dom_js(), [s_idx, canvas_w, canvas_h])
+                        slide_has_svg_img = any(
+                            isinstance(it, dict)
+                            and it.get("kind") == "img"
+                            and bool(it.get("isSvg"))
+                            and bool(it.get("captureId"))
+                            for it in (extracted.get("items") or [])
+                        )
+                        active_svg_page: Any = None
+                        if slide_has_svg_img:
+                            if hires_context is None:
+                                hires_context_kwargs = dict(context_kwargs)
+                                hires_context_kwargs["device_scale_factor"] = 3
+                                hires_context = browser.new_context(**hires_context_kwargs)
+                                if block_external_network:
+                                    hires_context.route("**/*", _restrict_route)
+                                    if hasattr(hires_context, "route_web_socket"):
+                                        hires_context.route_web_socket("**/*", lambda ws: ws.close())
+                                else:
+                                    _attach_external_font_guard(hires_context)
+                                hires_page = hires_context.new_page()
+                            hires_page.goto(f"{base_url}?slide={s_idx}", wait_until="domcontentloaded", timeout=20000)
+                            hires_page.evaluate(_WAIT_FOR_SLIDE_READY_JS, s_idx)
+                            hires_page.wait_for_timeout(150)
+                            hires_page.evaluate(_get_extract_slide_dom_js(), [s_idx, canvas_w, canvas_h])
+                            active_svg_page = hires_page
+                        stats, prev_morph_ids = _build_slide_from_extracted(
+                            prs,
+                            blank_layout,
+                            s_idx,
+                            extracted,
+                            canvas_w=canvas_w,
+                            canvas_h=canvas_h,
+                            tmp_dir=tmp_dir,
+                            resolver=resolver,
+                            prev_morph_ids=prev_morph_ids,
+                            page=page,
+                            svg_page=active_svg_page,
+                            font_profile=font_profile,
+                            wrap_mode=wrap_mode,
+                            speaker_note=notes_map.get(s_idx),
+                        )
+                        per_slide_stats.append(stats)
+                finally:
+                    if hires_context is not None:
+                        try:
+                            hires_context.close()
+                        except Exception:
+                            pass
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
     finally:
         server.shutdown()
         server.server_close()
