@@ -786,6 +786,7 @@ def _run_style_signature(run_data: dict[str, Any]) -> tuple[Any, ...]:
         round(float(run_data.get("fontSize", 24.0)), 2),
         int(run_data.get("fontWeight", 400)),
         str(run_data.get("fontStyle", "normal")).lower(),
+        bool(run_data.get("underline")),
         str(run_data.get("color", "")),
         round(float(run_data.get("opacity", 1.0)), 3),
         round(float(run_data.get("letterSpacingPx", 0.0)), 2),
@@ -2774,15 +2775,21 @@ def validate_slide_manifest(
                         raise ValueError(
                             f"Slide #{idx} text item #{item_idx} has invalid 'direction': {direction!r} (expected 'ltr' or 'rtl')"
                         )
+                item_rot_deg = 0.0
                 if "rotationDeg" in item and item["rotationDeg"] is not None:
                     rot_deg = item["rotationDeg"]
                     if not _is_finite_num(rot_deg):
                         raise ValueError(
                             f"Slide #{idx} text item #{item_idx} has invalid 'rotationDeg': {rot_deg!r} (expected finite number)"
                         )
+                    rot_val = float(rot_deg)
+                    mod_rot = rot_val % 360.0
+                    if mod_rot > 0.5 and (360.0 - mod_rot) > 0.5:
+                        item_rot_deg = rot_val
                 lines = item.get("lines")
                 if not isinstance(lines, list) or len(lines) == 0:
                     raise ValueError(f"Slide #{idx} text item #{item_idx} must have non-empty 'lines'")
+                parsed_line_rects: list[tuple[float, float, float, float]] = []
                 for ln in lines:
                     if not isinstance(ln, dict):
                         raise ValueError(f"Slide #{idx} text line must be an object")
@@ -2798,24 +2805,54 @@ def validate_slide_manifest(
                     lx, ly, lw, lh = float(ln["x"]), float(ln["y"]), float(ln["w"]), float(ln["h"])
                     if lw <= 0 or lh <= 0:
                         raise ValueError(f"Slide #{idx} text line has non-positive size: {lw}x{lh}")
-                    if check_sanity and (
-                        lx + lw <= 0
-                        or lx >= canvas_w
-                        or ly + lh <= 0
-                        or ly >= canvas_h
-                        or lx < -canvas_w * 0.5
-                        or ly < -canvas_h * 0.5
-                        or lx + lw > canvas_w * 1.5
-                        or ly + lh > canvas_h * 1.5
-                    ):
-                        raise ValueError(
-                            f"Sanity check failed on slide #{idx}: text line box ({lx},{ly},{lw},{lh}) outside canvas {canvas_w}x{canvas_h}"
-                        )
+                    parsed_line_rects.append((lx, ly, lw, lh))
                     runs = ln.get("runs")
                     if not isinstance(runs, list) or len(runs) == 0:
                         raise ValueError(f"Slide #{idx} text line must have non-empty 'runs'")
                     if any(isinstance(r, dict) and str(r.get("text") or "").strip() for r in runs):
                         text_item_count += 1
+                if check_sanity and parsed_line_rects:
+                    if abs(item_rot_deg) > 0.5:
+                        blk_cx = (
+                            min(r[0] for r in parsed_line_rects)
+                            + max(r[0] + r[2] for r in parsed_line_rects)
+                        ) * 0.5
+                        blk_cy = (
+                            min(r[1] for r in parsed_line_rects)
+                            + max(r[1] + r[3] for r in parsed_line_rects)
+                        ) * 0.5
+                        theta = math.radians(item_rot_deg)
+                        cos_t = math.cos(theta)
+                        sin_t = math.sin(theta)
+                        sanity_rects: list[tuple[float, float, float, float]] = []
+                        for lx, ly, lw, lh in parsed_line_rects:
+                            corners = (
+                                (lx - blk_cx, ly - blk_cy),
+                                (lx + lw - blk_cx, ly - blk_cy),
+                                (lx + lw - blk_cx, ly + lh - blk_cy),
+                                (lx - blk_cx, ly + lh - blk_cy),
+                            )
+                            sxs = [blk_cx + dx * cos_t - dy * sin_t for dx, dy in corners]
+                            sys_ = [blk_cy + dx * sin_t + dy * cos_t for dx, dy in corners]
+                            min_sx, max_sx = min(sxs), max(sxs)
+                            min_sy, max_sy = min(sys_), max(sys_)
+                            sanity_rects.append((min_sx, min_sy, max_sx - min_sx, max_sy - min_sy))
+                    else:
+                        sanity_rects = parsed_line_rects
+                    for sx, sy, sw, sh in sanity_rects:
+                        if (
+                            sx + sw <= 0
+                            or sx >= canvas_w
+                            or sy + sh <= 0
+                            or sy >= canvas_h
+                            or sx < -canvas_w * 0.5
+                            or sy < -canvas_h * 0.5
+                            or sx + sw > canvas_w * 1.5
+                            or sy + sh > canvas_h * 1.5
+                        ):
+                            raise ValueError(
+                                f"Sanity check failed on slide #{idx}: text line box ({sx},{sy},{sw},{sh}) outside canvas {canvas_w}x{canvas_h}"
+                            )
             else:
                 if kind == "table":
                     text_item_count += 1

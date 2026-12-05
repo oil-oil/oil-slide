@@ -548,6 +548,65 @@ class TestIssue6MidlinePunctuationFonts(unittest.TestCase):
         self.assertEqual([r.text for r in c11_runs], ["Normal"])
         self.assertEqual(_run_typefaces(c11_runs[0]), ("Segoe UI", "Microsoft YaHei"))
 
+    def test_coalesce_runs_preserves_distinct_underline_runs(self) -> None:
+        base_style = {
+            "fontFamily": "Inter, sans-serif",
+            "fontSize": 24.0,
+            "fontWeight": 400,
+            "fontStyle": "normal",
+            "color": "rgb(15, 23, 42)",
+            "opacity": 1.0,
+            "letterSpacingPx": 0.0,
+        }
+        runs = [
+            {**base_style, "text": "Link", "underline": True},
+            {**base_style, "text": " plain", "underline": False},
+            {**base_style, "text": " tail"},
+        ]
+        merged = h2p._coalesce_runs(runs)
+        self.assertEqual(len(merged), 2, msg=merged)
+        self.assertEqual(merged[0]["text"], "Link")
+        self.assertTrue(merged[0].get("underline"))
+        self.assertEqual(merged[1]["text"], " plain tail")
+        self.assertFalse(bool(merged[1].get("underline")))
+
+        # Also verify end-to-end reflow paragraph preserves underline boundary
+        prs = Presentation()
+        prs.slide_width = h2p.SLIDE_W_EMU
+        prs.slide_height = h2p.SLIDE_H_EMU
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        box = h2p.add_native_textbox(
+            slide,
+            {
+                "kind": "text",
+                "align": "left",
+                "blockWidth": 300.0,
+                "lines": [
+                    {
+                        "x": 100,
+                        "y": 100,
+                        "w": 220,
+                        "h": 32,
+                        "runs": [{**base_style, "text": "Underlined", "underline": True}],
+                    },
+                    {
+                        "x": 100,
+                        "y": 136,
+                        "w": 180,
+                        "h": 32,
+                        "joinFromPrev": "space",
+                        "runs": [{**base_style, "text": "normal", "underline": False}],
+                    },
+                ],
+            },
+            font_profile="windows",
+            wrap_mode="reflow",
+        )
+        p_runs = box.text_frame.paragraphs[0].runs
+        self.assertEqual([r.text for r in p_runs], ["Underlined ", "normal"])
+        self.assertTrue(p_runs[0].font.underline)
+        self.assertNotEqual(p_runs[1].font.underline, True)
+
 
 class TestIssue6RotatedText(unittest.TestCase):
     """#5a: Inverse-rotated local-axis line grouping + native box.rotation with 0° path untouched."""
@@ -820,6 +879,70 @@ class TestIssue6RotatedText(unittest.TestCase):
         for bad_svg in ("true", 1, []):
             with self.assertRaises(ValueError):
                 h2p.validate_slide_manifest(_base_manifest(img_extra={"isSvg": bad_svg}))
+
+    def test_validate_slide_manifest_sanity_uses_rotated_screen_aabb(self) -> None:
+        # 1080x1920 portrait canvas with a long 1551px -90deg vertical sidebar label centered at (60, 960).
+        # Its unrotated local x is -715.735 (< -canvas_w * 0.5 = -540), but its rotated screen AABB is
+        # [40..80] x [184.265..1735.735], completely inside the 1080x1920 canvas!
+        portrait_ok = {
+            "manifest_version": 1,
+            "canvas": {"width": 1080, "height": 1920},
+            "slides": [
+                {
+                    "slideIdx": 1,
+                    "hasVisibleText": True,
+                    "items": [
+                        {
+                            "kind": "text",
+                            "align": "left",
+                            "rotationDeg": -90.0,
+                            "lines": [
+                                {
+                                    "x": -715.735,
+                                    "y": 940.0,
+                                    "w": 1551.47,
+                                    "h": 40.0,
+                                    "runs": [{"text": "PORTRAIT VERTICAL SIDEBAR TITLE", "fontSize": 32}],
+                                }
+                            ],
+                        }
+                    ],
+                    "captureRequests": [],
+                }
+            ],
+        }
+        h2p.validate_slide_manifest(portrait_ok, check_sanity=True)
+
+        # Truly off-canvas rotated text (screen AABB entirely left of x=0) must still fail sanity check
+        portrait_offscreen = {
+            "manifest_version": 1,
+            "canvas": {"width": 1080, "height": 1920},
+            "slides": [
+                {
+                    "slideIdx": 1,
+                    "hasVisibleText": True,
+                    "items": [
+                        {
+                            "kind": "text",
+                            "align": "left",
+                            "rotationDeg": -90.0,
+                            "lines": [
+                                {
+                                    "x": -900.0,
+                                    "y": 940.0,
+                                    "w": 200.0,
+                                    "h": 40.0,
+                                    "runs": [{"text": "OFFSCREEN", "fontSize": 32}],
+                                }
+                            ],
+                        }
+                    ],
+                    "captureRequests": [],
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            h2p.validate_slide_manifest(portrait_offscreen, check_sanity=True)
 
 
 if __name__ == "__main__":
