@@ -608,6 +608,7 @@ class TestOilArtPptSkill(unittest.TestCase):
                 bg_rgb: tuple[int, int, int],
                 hl_h: int = 96,
                 hl_step: int = 1,
+                hl_duty: tuple[int, int] | None = None,
                 textured: bool = False,
             ) -> Path:
                 im = Image.new("RGB", (960, 540), bg_rgb)
@@ -625,7 +626,11 @@ class TestOilArtPptSkill(unittest.TestCase):
                 # Draw headline at y=110 (220px @ 1920x1080), height = hl_h // 2 at 960x540
                 h_half = max(8, hl_h // 2)
                 for row in range(110, 110 + h_half):
-                    if (row - 110) % hl_step == 0:
+                    if hl_duty is not None:
+                        num, den = hl_duty
+                        if ((row - 110) % den) < num:
+                            draw.line([(56, row), (420, row)], fill=(28, 42, 36))
+                    elif (row - 110) % hl_step == 0:
                         draw.line([(56, row), (420, row)], fill=(28, 42, 36))
                 im.save(path)
                 return path
@@ -702,7 +707,8 @@ class TestOilArtPptSkill(unittest.TestCase):
             self.assertFalse(tex_rep["ok"])
             self.assertTrue(any("background-mismatch" in m and "纸纹" in m for m in tex_rep["fidelity_issues"]))
 
-            # 3) Headline scale mismatch (< 80% height) and ink weight (< 70% density)
+            # 3) Headline scale mismatch (< 80% height), light-weight Chinese allowance (0.55–0.70),
+            #    and severe ink collapse (< 55% density)
             html_small_hl = _make_slide_img(
                 tmp_dir / "html-small-hl.png",
                 bg_rgb=(244, 206, 136),
@@ -716,11 +722,26 @@ class TestOilArtPptSkill(unittest.TestCase):
             self.assertFalse(hl_rep["ok"])
             self.assertTrue(any("headline-scale" in m and "headline_px" in m for m in hl_rep["fidelity_issues"]))
 
+            # Refined light-weight Chinese headline (300–500): ~60% ink density at full height passes
+            html_light_hl = _make_slide_img(
+                tmp_dir / "html-light-hl.png",
+                bg_rgb=(244, 206, 136),
+                hl_h=124,
+                hl_duty=(3, 5),  # 60% ink density (>= 0.55, < legacy 0.70)
+            )
+            light_rep = vd.evaluate_slide_fidelity(
+                slide_idx=1,
+                ref_path=ref_mustard,
+                html_shot_path=html_light_hl,
+            )
+            self.assertTrue(light_rep["ok"], msg=light_rep)
+            self.assertEqual(light_rep["fidelity_issues"], [])
+
             html_thin_hl = _make_slide_img(
                 tmp_dir / "html-thin-hl.png",
                 bg_rgb=(244, 206, 136),
                 hl_h=124,
-                hl_step=2,  # 50% ink density inside headline box
+                hl_step=2,  # 50% ink density (< 0.55) -> still blocked
             )
             thin_rep = vd.evaluate_slide_fidelity(
                 slide_idx=1,

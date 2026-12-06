@@ -3840,6 +3840,9 @@ def _resolve_effective_speaker_notes(
     return {}, None
 
 
+_NOTES_MASTER_RELTYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster"
+
+
 def _apply_slide_speaker_note(slide: Any, note_text: str | None) -> bool:
     """Write non-empty speaker note text to `slide.notes_slide.notes_text_frame.text`; skip when empty."""
     cleaned = _clean_speaker_note_text(note_text)
@@ -3851,6 +3854,63 @@ def _apply_slide_speaker_note(slide: Any, note_text: str | None) -> bool:
         tf.text = cleaned
         return True
     return False
+
+
+def _ensure_notes_master_id_lst(prs: Any) -> str | None:
+    """Ensure ppt/presentation.xml declares <p:notesMasterIdLst> in valid CT_Presentation order.
+
+    python-pptx creates notesMaster1.xml and its relationship in presentation.xml.rels when
+    writing speaker notes, but omits <p:notesMasterIdLst> from presentation.xml, causing
+    Apple Keynote to ignore or drop speaker notes. When a notesMaster relationship exists,
+    insert <p:notesMasterIdLst><p:notesMasterId r:id="..."/></p:notesMasterIdLst> after
+    <p:sldMasterIdLst> and before <p:sldIdLst>.
+    """
+    notes_master_rid: str | None = None
+    rels = getattr(getattr(prs, "part", None), "rels", None)
+    if rels is None:
+        return None
+    for rel in rels.values():
+        reltype = str(getattr(rel, "reltype", "") or "")
+        target_ref = str(getattr(rel, "target_ref", "") or "")
+        if reltype == _NOTES_MASTER_RELTYPE or (
+            reltype.endswith("/notesMaster") and "notesMaster" in target_ref
+        ):
+            notes_master_rid = str(rel.rId)
+            break
+    if not notes_master_rid:
+        return None
+
+    pres_el = prs._element
+    lst_tag = qn("p:notesMasterIdLst")
+    item_tag = qn("p:notesMasterId")
+    rid_attr = qn("r:id")
+
+    notes_lst = pres_el.find(lst_tag)
+    if notes_lst is None:
+        notes_lst = etree.Element(lst_tag)
+        item = etree.SubElement(notes_lst, item_tag)
+        item.set(rid_attr, notes_master_rid)
+    else:
+        existing_items = notes_lst.findall(item_tag)
+        if not any(el.get(rid_attr) == notes_master_rid for el in existing_items):
+            if existing_items:
+                existing_items[0].set(rid_attr, notes_master_rid)
+            else:
+                item = etree.SubElement(notes_lst, item_tag)
+                item.set(rid_attr, notes_master_rid)
+        pres_el.remove(notes_lst)
+
+    sld_master_lst = pres_el.find(qn("p:sldMasterIdLst"))
+    sld_id_lst = pres_el.find(qn("p:sldIdLst"))
+    if sld_master_lst is not None:
+        idx = list(pres_el).index(sld_master_lst) + 1
+        pres_el.insert(idx, notes_lst)
+    elif sld_id_lst is not None:
+        idx = list(pres_el).index(sld_id_lst)
+        pres_el.insert(idx, notes_lst)
+    else:
+        pres_el.insert(0, notes_lst)
+    return notes_master_rid
 
 
 def _resolve_deck_title(prs: Any, explicit_title: str | None = None, fallback_stem: str = "") -> str:
@@ -4065,6 +4125,7 @@ def build_pptx_from_manifest(
         canvas_h=canvas_h,
         fallback_stem=out_abs.stem,
     )
+    _ensure_notes_master_id_lst(prs)
     prs.save(str(out_abs))
     notes_slides = [int(st["slide"]) for st in per_slide_stats if st.get("has_notes")]
     result: dict[str, Any] = {
@@ -4488,6 +4549,7 @@ def compile_html_to_pptx(
         canvas_h=canvas_h,
         fallback_stem=out_abs.stem,
     )
+    _ensure_notes_master_id_lst(prs)
     prs.save(str(out_abs))
     notes_slides = [int(st["slide"]) for st in per_slide_stats if st.get("has_notes")]
     result: dict[str, Any] = {
