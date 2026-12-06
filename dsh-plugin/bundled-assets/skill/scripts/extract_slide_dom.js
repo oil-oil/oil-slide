@@ -1353,15 +1353,186 @@
       disp === 'list-item' || disp === 'flow-root'
     );
 
+    const isInlineTextFlexContainer = (el) => {
+      if (!el || el === slide) return false;
+      const cs = getComputedStyle(el);
+      if (cs.display !== 'flex' && cs.display !== 'inline-flex') return false;
+      if ((cs.flexDirection || '').startsWith('column')) return false;
+      if (cs.flexWrap === 'wrap') return false;
+      if (cs.justifyContent === 'space-between' || cs.justifyContent === 'space-around' || cs.justifyContent === 'space-evenly') return false;
+      if (Math.abs(getOwnRotationDeg(cs)) > 0.5) return false;
+      const chs = Array.from(el.children || []);
+      if (chs.length === 0 || chs.length > 5) return false;
+      const fs = parseFloat(cs.fontSize) || 18;
+      let prevRect = null;
+      for (const ch of chs) {
+        const tag = (ch.tagName || '').toUpperCase();
+        if (!['SPAN', 'STRONG', 'B', 'EM', 'I', 'SMALL', 'CODE', 'SUB', 'SUP'].includes(tag)) return false;
+        if (ch.children.length > 0) return false;
+        const ccs = getComputedStyle(ch);
+        if (ccs.display === 'none' || ccs.visibility === 'hidden') return false;
+        if (Math.abs(getOwnRotationDeg(ccs)) > 0.5) return false;
+        if (parseAlpha(ccs.backgroundColor) > 0.02) return false;
+        if ((parseFloat(ccs.borderTopWidth) || 0) > 0.2 || (parseFloat(ccs.borderLeftWidth) || 0) > 0.2 ||
+            (parseFloat(ccs.borderRightWidth) || 0) > 0.2 || (parseFloat(ccs.borderBottomWidth) || 0) > 0.2) return false;
+        if ((ch.style && (ch.style.marginLeft === 'auto' || ch.style.marginRight === 'auto'))) return false;
+        const cr = toStageRect(ch.getBoundingClientRect());
+        if (prevRect) {
+          const sameRow = Math.abs((cr.y + cr.h * 0.5) - (prevRect.y + prevRect.h * 0.5)) <= Math.max(cr.h, prevRect.h, fs) * 0.7;
+          const gapPx = cr.x - (prevRect.x + prevRect.w);
+          // Reject wide split-apart layouts (e.g. margin-left:auto pushed right badge)
+          if (!sameRow || gapPx < -2.0 || gapPx > Math.max(40.0, fs * 2.0)) return false;
+        }
+        prevRect = cr;
+      }
+      const r = toStageRect(el.getBoundingClientRect());
+      return r.h <= Math.max(64, fs * 2.8);
+    };
+
     const getBlockContainer = (el) => {
       let cur = el;
       while (cur && cur !== slide) {
         const cs = getComputedStyle(cur);
-        if (isBlockDisplay(cs.display)) return cur;
         if (Math.abs(getOwnRotationDeg(cs)) > 0.5) return cur;
+        if (isBlockDisplay(cs.display)) {
+          if (cur.parentElement && isInlineTextFlexContainer(cur.parentElement)) {
+            return cur.parentElement;
+          }
+          return cur;
+        }
         cur = cur.parentElement;
       }
       return el;
+    };
+
+    const detectCssAlignAndContainer = (blockEl, bcs, direction, isRotated) => {
+      let align = (bcs.textAlign || 'start').toLowerCase();
+      if (align === 'start') align = direction === 'rtl' ? 'right' : 'left';
+      if (align === 'end') align = direction === 'rtl' ? 'left' : 'right';
+      if (isRotated) {
+        return { align, contMeta: null };
+      }
+
+      const bCol = (bcs.flexDirection || '').startsWith('column');
+      const isBFlex = (bcs.display === 'flex' || bcs.display === 'inline-flex');
+      const isBGrid = (bcs.display === 'grid' || bcs.display === 'inline-grid');
+      if (align === 'left' && direction !== 'rtl') {
+        if (isBFlex && !bCol && bcs.justifyContent === 'center' && (blockEl.children.length === 0 || isInlineTextFlexContainer(blockEl))) {
+          align = 'center';
+        } else if (isBFlex && bCol && bcs.alignItems === 'center') {
+          align = 'center';
+        } else if (isBGrid && (bcs.justifyItems === 'center' || bcs.justifyContent === 'center')) {
+          align = 'center';
+        }
+      }
+
+      const par = blockEl.parentElement;
+      let isCssVertCentered = (isBFlex && !bCol && bcs.alignItems === 'center') || (isBGrid && bcs.alignItems === 'center');
+      let hasSpacedFlexParent = false;
+      if (par && par !== slide) {
+        const pcs = getComputedStyle(par);
+        const pCol = (pcs.flexDirection || '').startsWith('column');
+        const isPFlex = (pcs.display === 'flex' || pcs.display === 'inline-flex');
+        const isPGrid = (pcs.display === 'grid' || pcs.display === 'inline-grid');
+        if (isPFlex && !pCol && (pcs.justifyContent === 'space-between' || pcs.justifyContent === 'space-around' || pcs.justifyContent === 'space-evenly')) {
+          hasSpacedFlexParent = true;
+        }
+        if (align === 'left' && direction !== 'rtl' && !hasSpacedFlexParent) {
+          if (isPFlex && pCol && pcs.alignItems === 'center') align = 'center';
+          else if (isPFlex && !pCol && pcs.justifyContent === 'center' && par.children.length === 1) align = 'center';
+          else if (isPGrid && (pcs.justifyItems === 'center' || bcs.justifySelf === 'center')) align = 'center';
+        }
+        if ((isPFlex && !pCol && pcs.alignItems === 'center') || (isPGrid && pcs.alignItems === 'center')) {
+          isCssVertCentered = true;
+        }
+      }
+
+      // Locate immediate enclosing visual pill/card OR pure CSS/DOM segmented-bar tab (depth < 3)
+      let pillEl = null;
+      let isSegmentedTab = false;
+      let cur = blockEl;
+      for (let depth = 0; depth < 3 && cur && cur !== slide; depth++) {
+        const cs = getComputedStyle(cur);
+        const cr = toStageRect(cur.getBoundingClientRect());
+
+        // Pure CSS/DOM segmented-bar tab detection (zero class names):
+        // horizontal flex/inline-flex item (align-items: center, no media, h<=64, w<=520) inside
+        // a horizontal flex/inline-flex bar (h<=80, >=2 children) with visible fill/border
+        // where at least one sibling has fill/border or >=2 equal-height (<=4px) flex tabs.
+        const tabPar = cur.parentElement;
+        if (tabPar && tabPar !== slide) {
+          const pcs = getComputedStyle(tabPar);
+          const prBar = toStageRect(tabPar.getBoundingClientRect());
+          const pIsFlex = (pcs.display === 'flex' || pcs.display === 'inline-flex') && !(pcs.flexDirection || '').startsWith('column');
+          const cIsFlex = (cs.display === 'flex' || cs.display === 'inline-flex') && !(cs.flexDirection || '').startsWith('column') && cs.alignItems === 'center';
+          const barBg = parseAlpha(pcs.backgroundColor) > 0.02 || (pcs.backgroundImage && pcs.backgroundImage !== 'none');
+          const barBd = (parseFloat(pcs.borderTopWidth) || 0) > 0.2 || (parseFloat(pcs.borderLeftWidth) || 0) > 0.2 ||
+                        (parseFloat(pcs.borderRightWidth) || 0) > 0.2 || (parseFloat(pcs.borderBottomWidth) || 0) > 0.2;
+          const curNoMedia = !cur.querySelector('img, svg, canvas, video');
+          const curHasTxt = (cur.innerText || '').trim().length > 0;
+          if (pIsFlex && cIsFlex && curNoMedia && curHasTxt && prBar.h <= 80 && tabPar.children.length >= 2 && cr.h <= 64 && cr.w <= 520 && (barBg || barBd)) {
+            let sibHasFillOrBd = false;
+            let equalHeightTabs = 0;
+            for (const s of Array.from(tabPar.children)) {
+              const scs = getComputedStyle(s);
+              const sr = toStageRect(s.getBoundingClientRect());
+              const sBg = parseAlpha(scs.backgroundColor) > 0.02 || (scs.backgroundImage && scs.backgroundImage !== 'none');
+              const sBd = (parseFloat(scs.borderTopWidth) || 0) > 0.2 || (parseFloat(scs.borderLeftWidth) || 0) > 0.2 ||
+                          (parseFloat(scs.borderRightWidth) || 0) > 0.2 || (parseFloat(scs.borderBottomWidth) || 0) > 0.2;
+              if (sBg || sBd) sibHasFillOrBd = true;
+              if ((scs.display === 'flex' || scs.display === 'inline-flex') && scs.alignItems === 'center' && Math.abs(sr.h - cr.h) <= 4.0) {
+                equalHeightTabs++;
+              }
+            }
+            if (sibHasFillOrBd || equalHeightTabs >= 2) {
+              pillEl = cur;
+              isSegmentedTab = true;
+              break;
+            }
+          }
+        }
+
+        const hasBg = parseAlpha(cs.backgroundColor) > 0.02 || (cs.backgroundImage && cs.backgroundImage !== 'none');
+        const hasBd = (parseFloat(cs.borderTopWidth) || 0) > 0.2 || (parseFloat(cs.borderLeftWidth) || 0) > 0.2 ||
+                      (parseFloat(cs.borderRightWidth) || 0) > 0.2 || (parseFloat(cs.borderBottomWidth) || 0) > 0.2;
+        if ((hasBg || hasBd) && cr.h <= 220 && cr.w <= 1760) {
+          pillEl = cur;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+
+      if (isSegmentedTab && align === 'left' && direction !== 'rtl') {
+        align = 'center';
+      }
+
+      let contMeta = null;
+      if (pillEl) {
+        const pr = toStageRect(pillEl.getBoundingClientRect());
+        const hasMediaChild = Boolean(pillEl.querySelector('img, svg, canvas, video'));
+        const pillTextNorm = (pillEl.innerText || '').replace(/\s+/g, '');
+        const blkTextNorm = (blockEl.innerText || '').replace(/\s+/g, '');
+        const singleTextInPill = pillTextNorm.length > 0 && pillTextNorm === blkTextNorm;
+        const singleInPill = !hasMediaChild && singleTextInPill;
+        const p2cs = getComputedStyle(pillEl);
+        const p2Col = (p2cs.flexDirection || '').startsWith('column');
+        const p2IsFlex = p2cs.display === 'flex' || p2cs.display === 'inline-flex';
+        const p2IsGrid = p2cs.display === 'grid' || p2cs.display === 'inline-grid';
+        const p2Spaced = p2IsFlex && !p2Col && (p2cs.justifyContent === 'space-between' || p2cs.justifyContent === 'space-around' || p2cs.justifyContent === 'space-evenly');
+        const p2FlexVert = (p2IsFlex && !p2Col && p2cs.alignItems === 'center') ||
+                           (p2IsFlex && p2Col && p2cs.justifyContent === 'center') ||
+                           (p2IsGrid && p2cs.alignItems === 'center');
+        contMeta = {
+          rect: pr,
+          singleInPill,
+          singleTextInPill,
+          hasMediaChild,
+          hasSpacedFlex: Boolean(hasSpacedFlexParent || p2Spaced),
+          inSegmentedBar: Boolean(isSegmentedTab),
+          isCssVertCentered: Boolean(isCssVertCentered || p2FlexVert || isSegmentedTab),
+        };
+      }
+      return { align, contMeta };
     };
 
     const applyTextTransform = (txt, transform) => {
@@ -1505,15 +1676,10 @@
       if (!blockGroups.has(blockEl)) {
         const bcs = getComputedStyle(blockEl);
         const direction = (bcs.direction || 'ltr').toLowerCase() === 'rtl' ? 'rtl' : 'ltr';
-        let align = (bcs.textAlign || 'start').toLowerCase();
-        if (align === 'start') align = direction === 'rtl' ? 'right' : 'left';
-        if (align === 'end') align = direction === 'rtl' ? 'left' : 'right';
-        // Check flex centering when textAlign is start/left inside centered flex pill/button
-        if ((bcs.display === 'flex' || bcs.display === 'inline-flex') && bcs.justifyContent === 'center' && blockEl.children.length === 0) {
-          align = 'center';
-        }
         const blockStackInfo = getStackingInfo(blockEl);
         const rotationDeg = getVisualTextRotationDeg(blockEl);
+        const isRotBlock = Math.abs(rotationDeg) > 0.5;
+        const { align, contMeta } = detectCssAlignAndContainer(blockEl, bcs, direction, isRotBlock);
         const slotAnc = (parentEl.closest && parentEl.closest('[data-media-slot]')) || (blockEl.closest && blockEl.closest('[data-media-slot]'));
         const isSlotPlaceholder = Boolean(
           slotAnc && (
@@ -1527,10 +1693,13 @@
         blockGroups.set(blockEl, {
           blockEl,
           align,
+          contMeta,
+          isInlineFlex: !isRotBlock && isInlineTextFlexContainer(blockEl),
+          lastParentEl: null,
           direction,
           rotationDeg,
           isSlotPlaceholder,
-          blockWidth: getBlockContentWidth(blockEl, bcs, Math.abs(rotationDeg) > 0.5),
+          blockWidth: getBlockContentWidth(blockEl, bcs, isRotBlock),
           stackPath: blockStackInfo.stackPath,
           stackInfo: blockStackInfo,
           domOrder: 100000 + (++blockSeq),
@@ -1619,6 +1788,24 @@
         const cr = toStageRect(rects[0]);
         if (!preservesSpaces && cr.w <= 0.05 && ch === ' ') continue;
         if (cr.h <= 0.2) continue;
+        if (group.isInlineFlex && group.lastParentEl && group.lastParentEl !== parentEl && group.charItems.length > 0) {
+          const lastCh = group.charItems[group.charItems.length - 1];
+          const sameLine = Math.abs((cr.y + cr.h * 0.5) - (lastCh.rect.y + lastCh.rect.h * 0.5)) <= Math.max(cr.h, lastCh.rect.h) * 0.65;
+          const gapPx = cr.x - (lastCh.rect.x + lastCh.rect.w);
+          if (sameLine && lastCh.ch !== ' ' && ch !== ' ' && gapPx >= 2.0) {
+            group.charItems.push({
+              ch: ' ',
+              rect: { x: lastCh.rect.x + lastCh.rect.w, y: cr.y, w: Math.min(12, gapPx), h: cr.h },
+              style: styleObj,
+              node: textNode,
+              offset: i,
+              endOffset: i,
+              preservesSpaces: false,
+              preservesNewlines: false,
+            });
+          }
+        }
+        group.lastParentEl = parentEl;
         const outCh = applyTextTransform(ch, pcs.textTransform);
         group.charItems.push({
           ch: outCh,
@@ -1995,9 +2182,47 @@
       }
 
       if (outLines.length) {
+        let finalAlign = group.align;
+        let containerOut = null;
+        if (!isRotated && group.contMeta && group.contMeta.rect) {
+          const pr = group.contMeta.rect;
+          const blkMinX = Math.min(...outLines.map(l => l.x));
+          const blkMaxX = Math.max(...outLines.map(l => l.x + l.w));
+          const blkMinY = Math.min(...outLines.map(l => l.y));
+          const blkMaxY = Math.max(...outLines.map(l => l.y + l.h));
+          const leftM = blkMinX - pr.x;
+          const rightM = (pr.x + pr.w) - blkMaxX;
+          const topM = blkMinY - pr.y;
+          const botM = (pr.y + pr.h) - blkMaxY;
+          if (
+            finalAlign === 'left' &&
+            group.direction !== 'rtl' &&
+            group.contMeta.singleInPill &&
+            !group.contMeta.hasSpacedFlex &&
+            outLines.length <= 2 &&
+            Math.abs(leftM - rightM) <= 6.0 &&
+            leftM >= 3.0 &&
+            rightM >= 3.0
+          ) {
+            finalAlign = 'center';
+          }
+          const geomVertCentered = (
+            group.contMeta.singleTextInPill &&
+            outLines.length <= 2 &&
+            Math.abs(topM - botM) <= 6.0 &&
+            topM >= 2.0 &&
+            botM >= 2.0
+          );
+          containerOut = {
+            rect: pr,
+            singleInPill: Boolean(group.contMeta.singleInPill),
+            inSegmentedBar: Boolean(group.contMeta.inSegmentedBar),
+            vertCentered: Boolean((group.contMeta.isCssVertCentered || geomVertCentered) && outLines.length <= 2),
+          };
+        }
         const textItem = {
           kind: 'text',
-          align: group.align,
+          align: finalAlign,
           direction: group.direction,
           lines: outLines,
           stackPath: group.stackPath,
@@ -2009,6 +2234,9 @@
         }
         if (group.isSlotPlaceholder) {
           textItem.isSlotPlaceholder = true;
+        }
+        if (containerOut) {
+          textItem.container = containerOut;
         }
         if (isRotated) {
           textItem.rotationDeg = rotDeg;
