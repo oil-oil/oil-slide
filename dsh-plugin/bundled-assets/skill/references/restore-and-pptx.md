@@ -79,7 +79,7 @@
 <!-- slide: {"slide_number": 1, "bg": "#F7F8FA", "bg_image": "../assets/reference/bg-plate.png"} -->
 <style>
 /* 单页 CSS 会被 deck_shell.py 自动作用域隔离到 .slide[data-slide="1"]，不会串扰其他页 */
-.hero-title { font-size: 112px; font-weight: 800; }
+.hero-title { font-size: 112px; font-weight: 400; }
 </style>
 <div class="slide-body">
   <h1 class="hero-title">标题文案</h1>
@@ -95,12 +95,12 @@
 ### `deck_shell.py` 自动内建的工程护栏
 
 1. **零构建兼容 `file://` 与图标零 404**：内联全部 CSS/JS，内置 `<link rel="icon" href="data:,">`，禁止 `fetch()` 本地 JSON。
-2. **免费商用中英文字体库与 400–900 真实字重阶梯**：
-   - `deck_shell.py` 内置 7 套免费商用开源中英搭配（`theme.font_style`）：`"sans"`（MiSans / 普惠体 3.0 + Plus Jakarta Sans）、`"tech"`（MiSans / 普惠体 3.0 + Space Grotesk + JetBrains Mono）、`"serif"`（思源宋体 Source Han Serif CN + Fraunces + IBM Plex Mono）、`"editorial"`（朱雀仿宋 + Instrument Serif + IBM Plex Mono）、`"poster"`（阿里妈妈数黑体 + MiSans + Syne / Space Grotesk）、`"kinetic"`（得意黑 Smiley Sans + Space Grotesk + MiSans）、`"wenkai"`（霞鹜文楷 LXGW WenKai + Plus Jakarta Sans）；
-   - 页面 CSS 统一使用 `var(--font-display)` / `var(--font-sans)` / `var(--font-num)` / `var(--font-mono)`，大标题按原稿厚重度直接使用 `font-weight: 800` 或 `900`（不再受限于 macOS W6 半粗天花板），未装字体宿主回退时仍保证 `HiraginoSansGB-W6` 排在 `PingFangSC-Semibold` 之前；
+2. **免费商用中英文字体库与 300–900 真实字重阶梯（中文默认轻字重）**：
+   - `deck_shell.py` 内置 7 套免费商用开源中英搭配（`theme.font_style`）：`"sans"`（MiSans / 普惠体 3.0 `300–900` + Plus Jakarta Sans）、`"tech"`（MiSans / 普惠体 3.0 + Space Grotesk + JetBrains Mono）、`"serif"`（思源宋体 Source Han Serif CN + Fraunces + IBM Plex Mono）、`"editorial"`（朱雀仿宋 + Instrument Serif + IBM Plex Mono）、`"poster"`（阿里妈妈数黑体 + MiSans + Syne / Space Grotesk）、`"kinetic"`（得意黑 Smiley Sans + Space Grotesk + MiSans）、`"wenkai"`（霞鹜文楷 LXGW WenKai + Plus Jakarta Sans）；
+   - 页面 CSS 统一使用 `var(--font-display)` / `var(--font-sans)` / `var(--font-num)` / `var(--font-mono)`；**中文标题与正文默认优先 `300–500`（Light / Regular / Medium）偏轻、修长克制的字重**，靠字号反差、留白与对齐拉开层级，避免默认堆砌厚重特粗黑体（仅当参考原稿明确使用强海报粗体时才设 `font-weight: 700–900`）；未装字体宿主回退时仍保留完整字重阶梯；
    - 字体尺度与零漂移铁律（`1920×1080`）：**阶段二是忠实还原 `s1..sN.png`，不是重新设计**。优先对齐 `measure_slide_layout.py` 实测的 `headline_est_font_px`（±15%）、`hero_kpi_est_px`（±15%）与外边距，并按表达模式与参考图等比拉足字号与墨量：
-     - **现场演讲 / 展示型**：页眉/页码 `22–28px`，二级标题与序号 `36–64px` 粗体，正文/列表/说明 `26–36px`（绝不写网页式 `14–18px` 小字），表头/图注 `22–28px`，大 KPI 数字 `140–260px`（`tabular-nums`）；无参考值时兜底：封面主标 `104–140px`、内容主标 `84–116px`、正文 `26–34px`；
-     - **脱手传阅 / 管理咨询 / 数据报告型**：Action Title `42–58px` 粗体、单行副标 `22–26px`、模块小标 `24–30px`、正文/要点/数据表格 `17–24px`、坐标轴与底部来源 `13–16px`；
+     - **现场演讲 / 展示型**：页眉/页码 `22–28px`，二级标题与序号 `36–64px`（常规至中粗 `400–500`，靠字号与留白拉出层级，避免特粗黑体），正文/列表/说明 `26–36px`（绝不写网页式 `14–18px` 小字），表头/图注 `22–28px`，大 KPI 数字 `140–260px`（`tabular-nums`）；无参考值时兜底：封面主标 `104–140px`、内容主标 `84–116px`、正文 `26–34px`；
+     - **脱手传阅 / 管理咨询 / 数据报告型**：Action Title `42–58px`（常规至中粗 `400–500`，靠字号与留白拉出层级，避免特粗黑体）、单行副标 `22–26px`、模块小标 `24–30px`、正文/要点/数据表格 `17–24px`、坐标轴与底部来源 `13–16px`；
      - **通用锁定**：**逐字锁死文案**（不凭空加删行），**锁死色值与分隔线粗细**（不把黑字改橙或把实线淡化成浅灰），**锁死图表包围盒高度与点/柱密度**（视觉非背景墨量比 `ink_parity.nonbg_ratio` 保持在 `0.80–1.20`）。
 3. **无黑边无缝视口缩放、分页打印与触屏翻页**：`html, body` 动态同步当前页 `data-bg`（零黑边、零阴影）；`.deck-stage` 锁定 `position: absolute; left: 50%; top: 50%; width: 1920px; height: 1080px;` 并用 JS `fitStage()` 做 `translate(-50%, -50%) scale(Math.min(innerWidth/1920, innerHeight/1080))`；`?slide=1..N` 自动激活 `body.capture-mode` 隐藏控件与触屏热区；内置 `@media print`（`@page { size: 1920px 1080px; margin: 0; }`，自动展开全页、解除缩放并按页分页，浏览器直接打印/另存 PDF 即为标准 16:9 演示稿）以及触屏设备的左右隐形点击翻页热区与左右滑动翻页（桌面精细指针下自动隐藏热区）。
 4. **跨端字体、字距与数据一致性纪律**：
@@ -130,7 +130,7 @@
 
 **只要 `verification_ok` 为 `false`（含 `fidelity_issues` 阻断项），还原任务即未完成，严禁直接结束交付**。碰到以下阻断项时按对应方式一次修好并重跑 `--skip-pptx`：
 - **背景不一致（`background-mismatch`）**：设计稿底色偏离（ΔE > 12）或原稿带纸纹/肌理而 HTML 退化为平涂时，必须复用 `bg-plate.png` 或为该页生成去字净板写入 `bg_image`。
-- **标题缩水或字重过轻（`headline-scale`）**：HTML 标题高度低于设计稿的 80% 或标题框内墨量密度低于设计稿的 70% 时，按 `measure_slide_layout.py` 量出的 `headline_est_font_px`（`headline_px`）和 `800–900` 粗字重拉足标题体量。
+- **标题缩水或层级塌陷（`headline-scale`）**：HTML 标题高度低于设计稿的 80% 或标题框内墨量密度低于设计稿的 55% 时，按 `measure_slide_layout.py` 量出的 `headline_est_font_px`（`headline_px`）与匹配原稿的字重（中文默认 `300–500` 轻/常规字重，原稿特粗海报标再给 `700–900`）拉足标题体量。
 - **多出原稿没有的文字（`extra-text`）**：HTML 可见字数超出 `prompts/sN.txt` 逐字清单 30% 以上时，只保留设计稿上已有的文字，删掉自行添加的段落、解说或页脚。
 - **高开销 SVG 滤镜（`expensive-svg-filter`）**：移除内联或 `data:image/svg+xml` 中的 `feTurbulence` / `feDisplacementMap` / `feConvolveMatrix`，改用轻量 CSS 渐变或 `assets/plates/` 净板。
 - **裁切残字（`residual-crop-text`）**：`assets/crops/` 或 `assets/cutouts/` 上下边缘残留切碎文字带时，收紧 `--bbox` 重裁或走路径 2 重抽干净透明素材。
@@ -150,7 +150,7 @@
 **演讲者备注写入（`notes/speaker-notes.md`）**：
 - 标准路径为工作区根目录下 `notes/speaker-notes.md`（也可用 `--notes <path>` 指定 `.md` 或 `.json` 文件，传 `--no-auto-notes` 可关闭自动发现）。
 - Markdown 按标题行精确绑定 1-based 页号（支持 `## Slide 1`、`## Slide 01: 开场`、`## 第 1 页`、`## P1`、`## Page 1`、`## S1`），JSON 支持 `{"1": "..."}`、`{"notes": {...}}` 或 `{"slides": [{"slide": 1, "notes": "..."}]}`。
-- 每页备注写入原生 `slide.notes_slide.notes_text_frame.text`；缺页或空白页不顺延错位且不创建多余 `notes_slide`，无备注时完全保持原输出结构；`--from-manifest` 路径同样支持 `notes/speaker-notes.md`、`--notes` 与清单内 `speaker_notes` / 单页 `notes` 字段。
+- 每页备注写入原生 `slide.notes_slide.notes_text_frame.text`，并自动在 `ppt/presentation.xml` 合法 OOXML 节点顺序（`<p:sldMasterIdLst>` 之后、`<p:sldIdLst>` 之前）补齐 `<p:notesMasterIdLst><p:notesMasterId r:id="..."/></p:notesMasterIdLst>` 以确保 Apple Keynote 与 PowerPoint 均可完整读取演讲者备注；缺页或空白页不顺延错位且不创建多余 `notes_slide`，无备注时完全保持原输出结构；`--from-manifest` 路径同样支持 `notes/speaker-notes.md`、`--notes` 与清单内 `speaker_notes` / 单页 `notes` 字段。
 
 `verify_deck.py` 同时校验 HTML 可见 `<img>` 与 PPTX `<p:pic>` 数量一致（缺失图片以 `pptx-missing-image` 直接阻断），并对 `Arial Black` 字宽漂移风险、非常规字体回退及 `> 15 MB` 过大 `.pptx` 输出预警。用看图能力核对 `verify/compare-html-vs-pptx.png`，确认无意外折行、无字距粘连、无阴影色边、无图形错位。
 

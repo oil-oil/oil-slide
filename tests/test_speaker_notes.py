@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 from pptx import Presentation
@@ -92,6 +94,48 @@ def _minimal_html_deck(slide_count: int = 3) -> str:
         "});"
         "</script></body></html>"
     )
+
+
+def _inspect_presentation_notes_master(pptx_path: Path) -> dict:
+    """Inspect ppt/presentation.xml and ppt/_rels/presentation.xml.rels for Keynote notesMaster compatibility."""
+    ns_p = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ns_rel = "http://schemas.openxmlformats.org/package/2006/relationships"
+    with zipfile.ZipFile(pptx_path, "r") as zf:
+        pres_root = ET.fromstring(zf.read("ppt/presentation.xml"))
+        rels_root = ET.fromstring(zf.read("ppt/_rels/presentation.xml.rels"))
+
+    child_tags = [el.tag for el in list(pres_root)]
+    notes_master_rel_ids = [
+        rel.attrib["Id"]
+        for rel in rels_root.findall(f"{{{ns_rel}}}Relationship")
+        if rel.attrib.get("Type", "").endswith("/notesMaster")
+        and "notesMaster1.xml" in rel.attrib.get("Target", "")
+    ]
+    notes_lst = pres_root.find(f"{{{ns_p}}}notesMasterIdLst")
+    notes_ids = (
+        [
+            el.attrib.get(f"{{{ns_r}}}id")
+            for el in notes_lst.findall(f"{{{ns_p}}}notesMasterId")
+        ]
+        if notes_lst is not None
+        else []
+    )
+    return {
+        "child_tags": child_tags,
+        "notes_master_rel_ids": notes_master_rel_ids,
+        "has_notes_master_id_lst": notes_lst is not None,
+        "notes_master_ids": notes_ids,
+        "sld_master_idx": child_tags.index(f"{{{ns_p}}}sldMasterIdLst")
+        if f"{{{ns_p}}}sldMasterIdLst" in child_tags
+        else -1,
+        "notes_master_idx": child_tags.index(f"{{{ns_p}}}notesMasterIdLst")
+        if f"{{{ns_p}}}notesMasterIdLst" in child_tags
+        else -1,
+        "sld_id_idx": child_tags.index(f"{{{ns_p}}}sldIdLst")
+        if f"{{{ns_p}}}sldIdLst" in child_tags
+        else -1,
+    }
 
 
 class TestSpeakerNotesParsing(unittest.TestCase):
@@ -204,6 +248,15 @@ class TestSpeakerNotesPptxWrite(unittest.TestCase):
                 "总结：核心指标提升 3 倍。",
             )
 
+            # Keynote compatibility: <p:notesMasterIdLst> must be declared between
+            # <p:sldMasterIdLst> and <p:sldIdLst> with r:id matching notesMaster1.xml.
+            nm = _inspect_presentation_notes_master(out_pptx)
+            self.assertEqual(len(nm["notes_master_rel_ids"]), 1, nm)
+            self.assertTrue(nm["has_notes_master_id_lst"], nm)
+            self.assertEqual(nm["notes_master_ids"], nm["notes_master_rel_ids"], nm)
+            self.assertGreater(nm["notes_master_idx"], nm["sld_master_idx"], nm)
+            self.assertLess(nm["notes_master_idx"], nm["sld_id_idx"], nm)
+
     def test_manifest_build_without_notes_is_backward_compatible(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -222,6 +275,9 @@ class TestSpeakerNotesPptxWrite(unittest.TestCase):
             prs = Presentation(str(out_pptx))
             for slide in prs.slides:
                 self.assertFalse(slide.has_notes_slide)
+            nm = _inspect_presentation_notes_master(out_pptx)
+            self.assertEqual(nm["notes_master_rel_ids"], [], nm)
+            self.assertFalse(nm["has_notes_master_id_lst"], nm)
 
     def test_html_compile_auto_discovers_notes_and_cli_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -243,6 +299,12 @@ class TestSpeakerNotesPptxWrite(unittest.TestCase):
             self.assertEqual(prs.slides[0].notes_slide.notes_text_frame.text, "Auto note 1")
             self.assertFalse(prs.slides[1].has_notes_slide)
             self.assertEqual(prs.slides[2].notes_slide.notes_text_frame.text, "Auto note 3")
+            nm_auto = _inspect_presentation_notes_master(out_auto)
+            self.assertEqual(len(nm_auto["notes_master_rel_ids"]), 1, nm_auto)
+            self.assertTrue(nm_auto["has_notes_master_id_lst"], nm_auto)
+            self.assertEqual(nm_auto["notes_master_ids"], nm_auto["notes_master_rel_ids"], nm_auto)
+            self.assertGreater(nm_auto["notes_master_idx"], nm_auto["sld_master_idx"], nm_auto)
+            self.assertLess(nm_auto["notes_master_idx"], nm_auto["sld_id_idx"], nm_auto)
 
             # Explicit CLI --notes JSON override
             override_json = root / "custom-notes.json"

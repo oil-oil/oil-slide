@@ -185,7 +185,13 @@ def _build_font_faces(font_style: str) -> tuple[str, str, str, str, str]:
         "local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), "
         "local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Microsoft YaHei Bold')"
     )
-    shared_faces = f"""    /* Alibaba PuHuiTi 3.0 — full 400..900 weight ladder (Free Commercial) */
+    shared_faces = f"""    /* Alibaba PuHuiTi 3.0 — full 300..900 weight ladder (Free Commercial) */
+    @font-face {{
+      font-family: 'AlibabaPuHuiTi3';
+      src: local('AlibabaPuHuiTi_3_45_Light'), local('Alibaba PuHuiTi 3.0 45 Light'), local('PingFangSC-Light'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC Light'), local('NotoSansCJKsc-Light'), local('Source Han Sans SC Light'), local('Microsoft YaHei Light'), local('Microsoft YaHei');
+      font-weight: 300;
+      font-style: normal;
+    }}
     @font-face {{
       font-family: 'AlibabaPuHuiTi3';
       src: local('AlibabaPuHuiTi_3_55_Regular'), local('Alibaba PuHuiTi 3.0 55 Regular'), local('PingFangSC-Regular'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC'), local('NotoSansCJKsc-Regular'), local('Source Han Sans SC'), local('Microsoft YaHei'), local('WenQuanYi Micro Hei');

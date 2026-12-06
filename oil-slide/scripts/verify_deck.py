@@ -2547,7 +2547,9 @@ BG_TEXTURE_REF_MIN = 1.85
 BG_TEXTURE_HTML_FLAT_MAX = 0.90
 BG_TEXTURE_RATIO_MIN = 0.48
 HEADLINE_HEIGHT_RATIO_MIN = 0.80
-HEADLINE_INK_WEIGHT_RATIO_MIN = 0.70
+# Allow light/regular Chinese headline weights (300–500) without false positives
+# while still blocking severe ink/contrast collapse (< 0.55) or height collapse (< 0.80).
+HEADLINE_INK_WEIGHT_RATIO_MIN = 0.55
 EXTRA_TEXT_RATIO_MAX = 1.30
 
 _HEADLINE_WINDOWS: list[tuple[str, int, int, int, int, float, int | None, int | None]] = [
@@ -3070,7 +3072,7 @@ def evaluate_slide_fidelity(
                 issues.append(
                     f"Slide {slide_idx}: headline-scale — 标题墨量只有设计稿的 {dpct}%"
                     f"（标题高度 {int(round(h_ratio * 100))}%），"
-                    f"按设计稿量出的 headline_px（约 {est_px}px）与粗字重设置"
+                    f"按设计稿量出的 headline_px（约 {est_px}px）与匹配原稿的字重设置"
                 )
 
     # 3. Extra text check against prompts/sN.txt
