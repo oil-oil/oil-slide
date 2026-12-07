@@ -33,8 +33,9 @@
    - **清理裁切杂边**：每张裁切图入画前检查四边，确认未带入原参考图的页眉/页脚细线、邻列留白边条或残留字屑；若存在，向内收紧 `--bbox` 重裁或以 `object-fit: cover` 铺满相框。
    - **区分平面 2D 边框/标尺与立体 3D 透视标记**：参考图里正面平贴的 2D 框线、铭牌或线性标尺，裁切时向内避开并改用原生 HTML/CSS 与 `<img>` 边框重建；附着在立体物件透视面上的 3D 刻度或表面纹理标记则完整保留，避免生硬擦除留下修补痕。
    - **禁止悬空硬切边**：被截断的主体边缘必须三选一——贴死对应画布边缘（`top/bottom/left/right: 0`，`verify_deck.py` 以 `floating-bleed-cutout` 拦截悬空刀口）、收进显式 CSS 边框/相框（`html_to_pptx.py` 自动保留 `<img>` 的原生 PPTX 边框），或用 `--fade-edge`（纯色底加 `--matte-bg`）自然溶出。
-5. **真实产品截图/录屏留位契约（`data-media-slot`）**：
-   - 空槽态使用标准 DOM 属性输出素白圆角悬浮画板与居中浅灰引导字（禁止塞入假界面、假按钮或乱码线框）：
+5. **真实产品截图/录屏留位契约（`data-media-slot`）与本地填图**：
+   - **三段边界**：已有真实截图/实拍时直接原图入画；需展示自家产品/软件真实操作界面、录屏演示或特定实拍但暂未提供截图时，默认主动留位并输出标准 `data-media-slot`；概念隐喻/通用插画/情绪配图页仍正常走 AI 生图，不滥用占位框。
+   - 空槽态使用标准 DOM 属性输出素白圆角悬浮画板与居中浅灰引导字（禁止塞入假界面、假按钮、假仪表盘或乱码线框）：
 ```html
 <div
   class="media-slot"
@@ -46,7 +47,18 @@
   <span class="media-slot-placeholder">点击或拖入产品截图</span>
 </div>
 ```
-   - 已填图态在容器内放入 `<img src="..." alt="..." style="width:100%;height:100%;object-fit:contain;object-position:50% 50%;display:block;" />`（支持 `object-fit: cover` / `contain` 与任意 `object-position`），隐藏或移除 `.media-slot-placeholder`，并在容器上标记 `data-slot-filled="1"`。`html_to_pptx.py` 在浏览器路径与 `--from-manifest` 无浏览器路径下均原生保留空槽圆角画板、细边框、柔和外阴影与居中可编辑引导字，以及已填图槽位的 `cover`/`contain` + `object-position` 精准裁切与父容器继承圆角遮罩。
+   - 已填图态在容器内放入 `<img src="..." alt="..." style="width:100%;height:100%;object-fit:contain;object-position:50% 50%;display:block;" />`（支持 `object-fit: cover` / `contain` 与任意 `object-position`），隐藏或移除 `.media-slot-placeholder`（原占位文案保留在 `data-slot-label` 以便无损清空），并在容器上标记 `data-slot-filled="1"`。`html_to_pptx.py` 在浏览器路径与 `--from-manifest` 无浏览器路径下均原生保留空槽圆角画板、细边框、柔和外阴影与居中可编辑引导字，以及已填图槽位的 `cover`/`contain` + `object-position` 精准裁切与父容器继承圆角遮罩。
+   - **本地用户填图入口（`scripts/fill_media_slot.py`）**：交付含 `data-media-slot` 的本地幻灯片后，既可用命令行一行填图/清空，也可启动本地交互画布点击、拖入或 `⌘V` 粘贴截图并一键重编原生 `.pptx`（`web/index.html` 零编辑器脚本污染）：
+```text
+# 查看全部槽位状态
+<python> scripts/fill_media_slot.py . --list
+
+# CLI 一行填图并重编原生 PPTX（或加 --clear 无损清空）
+<python> scripts/fill_media_slot.py . --slide 1 --slot 1 --image /path/to/shot.png --fit contain --recompile
+
+# 启动本地浏览器交互画布（点击选图 / 拖入 / ⌘V 粘贴 / 切换完整与铺满 / 导出 PPTX）
+<python> scripts/fill_media_slot.py . --serve
+```
 
 ## 二、先量测像素坐标骨架（`scripts/measure_slide_layout.py`）
 
