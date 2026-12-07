@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from lxml import etree
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw, ImageOps
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.dml import MSO_LINE_DASH_STYLE
@@ -325,6 +325,51 @@ def _clear_shape_shadow(shape: Any) -> None:
     for eff in sp_pr.findall(qn("a:effectLst")):
         sp_pr.remove(eff)
     etree.SubElement(sp_pr, qn("a:effectLst"))
+
+
+def _apply_outer_shadow(shape: Any, shadow_spec: dict[str, Any] | None) -> bool:
+    """Attach a soft native OOXML <a:outerShdw> effect to a shape or picture."""
+    if not isinstance(shadow_spec, dict) or shape is None:
+        return False
+    parsed = parse_css_color(str(shadow_spec.get("color") or ""))
+    if not parsed:
+        return False
+    rgb, col_alpha = parsed
+    raw_alpha = shadow_spec.get("alpha")
+    if isinstance(raw_alpha, (int, float)) and not isinstance(raw_alpha, bool) and math.isfinite(float(raw_alpha)):
+        eff_alpha = max(0.0, min(1.0, float(raw_alpha)))
+    else:
+        eff_alpha = col_alpha
+    if eff_alpha <= 0.005:
+        return False
+    ox = float(shadow_spec.get("offsetX") or 0.0)
+    oy = float(shadow_spec.get("offsetY") or 0.0)
+    blur_px = max(0.0, float(shadow_spec.get("blur") or 0.0))
+    dist_emu = max(0, int(round(math.hypot(ox, oy) * EMU_PER_PX)))
+    blur_emu = max(0, int(round(blur_px * EMU_PER_PX)))
+    if dist_emu == 0 and blur_emu == 0:
+        return False
+    deg = math.degrees(math.atan2(oy, ox)) % 360.0
+    dir_ooxml = int(round(deg * 60_000.0)) % 21_600_000
+    alpha_val = max(1000, min(100_000, int(round(eff_alpha * 100_000.0))))
+    hex_rgb = f"{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
+
+    shape.shadow.inherit = False
+    sp_pr = shape._element.spPr
+    for eff in sp_pr.findall(qn("a:effectLst")):
+        sp_pr.remove(eff)
+    eff_lst = etree.SubElement(sp_pr, qn("a:effectLst"))
+    outer = etree.SubElement(eff_lst, qn("a:outerShdw"))
+    outer.set("blurRad", str(blur_emu))
+    outer.set("dist", str(dist_emu))
+    outer.set("dir", str(dir_ooxml))
+    outer.set("algn", "ctr")
+    outer.set("rotWithShape", "0")
+    srgb = etree.SubElement(outer, qn("a:srgbClr"))
+    srgb.set("val", hex_rgb)
+    a_el = etree.SubElement(srgb, qn("a:alpha"))
+    a_el.set("val", str(alpha_val))
+    return True
 
 
 PPTX_SAFE_FORMATS = {"PNG", "JPEG", "GIF", "BMP", "TIFF"}
@@ -1109,7 +1154,8 @@ def add_native_textbox(
     tf = box.text_frame
     tf.clear()
     tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
-    tf.word_wrap = bool(has_soft_wrapped_para)
+    is_slot_placeholder = bool(tb.get("isSlotPlaceholder"))
+    tf.word_wrap = bool(has_soft_wrapped_para or is_slot_placeholder)
     tf.auto_size = MSO_AUTO_SIZE.NONE
     tf.vertical_anchor = MSO_ANCHOR.TOP
 
@@ -1322,9 +1368,11 @@ def _emit_box_item(slide: Any, item: dict[str, Any]) -> None:
         if all(abs(vw - w0) < 0.2 and vc == c0 and abs(va - a0) < 0.02 and vs == s0 for vw, vc, va, vs in vals[1:]):
             uniform_border = True
 
+    box_shadow = item.get("boxShadow") if isinstance(item.get("boxShadow"), dict) else None
+
     if uniform_border:
         w0, c0, a0, s0 = parsed_edges["top"]
-        add_native_shape(
+        sh = add_native_shape(
             slide,
             x,
             y,
@@ -1337,11 +1385,13 @@ def _emit_box_item(slide: Any, item: dict[str, Any]) -> None:
             border_style=s0,
             shape_kind=shape_kind,
         )
+        if box_shadow:
+            _apply_outer_shadow(sh, box_shadow)
         return
 
     # Otherwise emit fill shape first (if any), then crisp individual edge bars or dashed lines
     if fill_rgba:
-        add_native_shape(
+        sh = add_native_shape(
             slide,
             x,
             y,
@@ -1353,6 +1403,8 @@ def _emit_box_item(slide: Any, item: dict[str, Any]) -> None:
             radius_px=radius_px,
             shape_kind=shape_kind,
         )
+        if box_shadow:
+            _apply_outer_shadow(sh, box_shadow)
 
     for side, (bw_f, b_rgb, b_alpha, b_style) in parsed_edges.items():
         if b_style in ("dashed", "dotted"):
@@ -2087,6 +2139,234 @@ def _apply_slide_timing(slide: Any, anim_entries: list[dict[str, Any]], preset_c
     return len(dedup)
 
 
+def _apply_rounded_corners_rgba(
+    im: Image.Image,
+    radius_px_img: float,
+    *,
+    clip_box_img: tuple[float, float, float, float] | None = None,
+) -> tuple[Image.Image, bool]:
+    """Apply 2x supersampled anti-aliased rounded-rect alpha mask to a Pillow image.
+
+    When `clip_box_img` is provided as `(x0, y0, x1, y1)` in the image's pixel coordinate
+    space, the rounded rectangle is drawn at that container rect so `object-fit: contain`
+    only rounds corners that actually touch the container's rounded boundary.
+    Returns `(rgba_image, clipped_any_pixel)`.
+    """
+    rgba = im.convert("RGBA")
+    w, h = rgba.size
+    if w <= 0 or h <= 0:
+        return rgba, False
+    if clip_box_img is None:
+        bx0, by0, bx1, by1 = 0.0, 0.0, float(w), float(h)
+    else:
+        bx0, by0, bx1, by1 = clip_box_img
+    bw = max(1.0, bx1 - bx0)
+    bh = max(1.0, by1 - by0)
+    rad = min(max(0.0, float(radius_px_img)), bw * 0.5, bh * 0.5)
+    if rad < 0.5:
+        return rgba, False
+
+    # 2x supersampled mask for crisp anti-aliased corners
+    ss = 2
+    mw, mh = w * ss, h * ss
+    mask_hi = Image.new("L", (mw, mh), 0)
+    draw = ImageDraw.Draw(mask_hi)
+    draw.rounded_rectangle(
+        [
+            int(round(bx0 * ss)),
+            int(round(by0 * ss)),
+            int(round(bx1 * ss)) - 1,
+            int(round(by1 * ss)) - 1,
+        ],
+        radius=rad * ss,
+        fill=255,
+    )
+    mask = mask_hi.resize((w, h), Image.Resampling.LANCZOS)
+    lo, _ = mask.getextrema()
+    if lo >= 254:
+        return rgba, False
+    existing_a = rgba.getchannel("A")
+    combined_a = ImageChops.multiply(existing_a, mask)
+    out = rgba.copy()
+    out.putalpha(combined_a)
+    return out, True
+
+
+def _prepare_fitted_picture(
+    img_path: Path,
+    box_x: float,
+    box_y: float,
+    box_w: float,
+    box_h: float,
+    *,
+    object_fit: str = "fill",
+    pos_x: float = 0.5,
+    pos_y: float = 0.5,
+    radius_px: float = 0.0,
+    tmp_dir: Path | None = None,
+) -> tuple[Path, float, float, float, float]:
+    """Prepare a local raster image for native PPTX placement respecting CSS object-fit,
+    object-position (normalized 0..1), and border-radius (including inherited slot radius).
+
+    Returns `(resolved_image_path, place_x, place_y, place_w, place_h)` in canvas CSS px.
+    """
+    fit = str(object_fit or "fill").strip().lower()
+    if fit not in ("cover", "contain", "fill", "none", "scale-down"):
+        fit = "fill"
+    px = max(0.0, min(1.0, float(pos_x)))
+    py = max(0.0, min(1.0, float(pos_y)))
+    rad = max(0.0, float(radius_px or 0.0))
+
+    if fit == "fill" and rad < 0.5:
+        return img_path, box_x, box_y, box_w, box_h
+    if not img_path.is_file() or box_w <= 0.2 or box_h <= 0.2:
+        return img_path, box_x, box_y, box_w, box_h
+
+    work_dir = tmp_dir if tmp_dir is not None else Path(tempfile.gettempdir())
+    work_dir.mkdir(parents=True, exist_ok=True)
+    st = img_path.stat()
+    key_raw = (
+        f"{img_path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{fit}|"
+        f"{px:.4f}|{py:.4f}|{box_w:.2f}|{box_h:.2f}|{rad:.2f}"
+    )
+    key = hashlib.sha1(key_raw.encode("utf-8", errors="ignore")).hexdigest()[:14]
+
+    try:
+        with Image.open(img_path) as raw_im:
+            raw_exif_orient = raw_im.getexif().get(274, 1) if hasattr(raw_im, "getexif") else 1
+            exif_transposed = raw_exif_orient not in (None, 1)
+            im = ImageOps.exif_transpose(raw_im)
+            src_w, src_h = im.size
+            if src_w <= 0 or src_h <= 0:
+                return img_path, box_x, box_y, box_w, box_h
+
+            box_ratio = box_w / max(1e-6, box_h)
+            src_ratio = src_w / max(1e-6, src_h)
+
+            if fit == "scale-down":
+                fit = "none" if (src_w <= box_w and src_h <= box_h) else "contain"
+
+            if fit == "cover":
+                if src_ratio > box_ratio:
+                    crop_h = src_h
+                    crop_w = max(1, min(src_w, int(round(src_h * box_ratio))))
+                    left = int(round((src_w - crop_w) * px))
+                    top = 0
+                else:
+                    crop_w = src_w
+                    crop_h = max(1, min(src_h, int(round(src_w / box_ratio))))
+                    left = 0
+                    top = int(round((src_h - crop_h) * py))
+                left = max(0, min(src_w - crop_w, left))
+                top = max(0, min(src_h - crop_h, top))
+                cropped = im.crop((left, top, left + crop_w, top + crop_h))
+                clipped_rad = False
+                if rad >= 0.5:
+                    rad_img = rad * (cropped.width / max(1.0, box_w))
+                    cropped, clipped_rad = _apply_rounded_corners_rgba(cropped, rad_img)
+                if clipped_rad:
+                    out_p = work_dir / f"slot-cover-{key}.png"
+                    cropped.save(out_p, "PNG", optimize=True)
+                    return out_p, box_x, box_y, box_w, box_h
+                out_p = _save_optimal_pptx_image(cropped, work_dir, f"slot-cover-{key}")
+                return out_p, box_x, box_y, box_w, box_h
+
+            if fit == "contain":
+                if src_ratio > box_ratio:
+                    fit_w = box_w
+                    fit_h = box_w / src_ratio
+                else:
+                    fit_h = box_h
+                    fit_w = box_h * src_ratio
+                place_x = box_x + (box_w - fit_w) * px
+                place_y = box_y + (box_h - fit_h) * py
+                if rad >= 0.5:
+                    scale_x = src_w / max(1.0, fit_w)
+                    scale_y = src_h / max(1.0, fit_h)
+                    scale = (scale_x + scale_y) * 0.5
+                    clip_box = (
+                        (box_x - place_x) * scale_x,
+                        (box_y - place_y) * scale_y,
+                        (box_x + box_w - place_x) * scale_x,
+                        (box_y + box_h - place_y) * scale_y,
+                    )
+                    rounded, clipped_rad = _apply_rounded_corners_rgba(
+                        im, rad * scale, clip_box_img=clip_box
+                    )
+                    if clipped_rad:
+                        out_p = work_dir / f"slot-contain-{key}.png"
+                        rounded.save(out_p, "PNG", optimize=True)
+                        return out_p, place_x, place_y, fit_w, fit_h
+                if exif_transposed:
+                    out_p = _save_optimal_pptx_image(im, work_dir, f"slot-contain-exif-{key}")
+                    return out_p, place_x, place_y, fit_w, fit_h
+                return img_path, place_x, place_y, fit_w, fit_h
+
+            if fit == "none":
+                nat_w = float(src_w)
+                nat_h = float(src_h)
+                off_x = (box_w - nat_w) * px
+                off_y = (box_h - nat_h) * py
+                vis_x0 = max(0.0, off_x)
+                vis_y0 = max(0.0, off_y)
+                vis_x1 = min(box_w, off_x + nat_w)
+                vis_y1 = min(box_h, off_y + nat_h)
+                if vis_x1 <= vis_x0 or vis_y1 <= vis_y0:
+                    return img_path, box_x, box_y, box_w, box_h
+                c_l = max(0, int(round(vis_x0 - off_x)))
+                c_t = max(0, int(round(vis_y0 - off_y)))
+                c_r = min(src_w, max(c_l + 1, int(round(vis_x1 - off_x))))
+                c_b = min(src_h, max(c_t + 1, int(round(vis_y1 - off_y))))
+                place_x = box_x + vis_x0
+                place_y = box_y + vis_y0
+                place_w = vis_x1 - vis_x0
+                place_h = vis_y1 - vis_y0
+                cropped = im.crop((c_l, c_t, c_r, c_b))
+                clipped_rad = False
+                if rad >= 0.5:
+                    clip_box = (
+                        box_x - place_x,
+                        box_y - place_y,
+                        box_x + box_w - place_x,
+                        box_y + box_h - place_y,
+                    )
+                    cropped, clipped_rad = _apply_rounded_corners_rgba(
+                        cropped, rad, clip_box_img=clip_box
+                    )
+                if clipped_rad:
+                    out_p = work_dir / f"slot-none-{key}.png"
+                    cropped.save(out_p, "PNG", optimize=True)
+                    return out_p, place_x, place_y, place_w, place_h
+                if c_l == 0 and c_t == 0 and c_r == src_w and c_b == src_h:
+                    if exif_transposed:
+                        out_p = _save_optimal_pptx_image(im, work_dir, f"slot-none-exif-{key}")
+                        return out_p, place_x, place_y, place_w, place_h
+                    return img_path, place_x, place_y, place_w, place_h
+                out_p = _save_optimal_pptx_image(cropped, work_dir, f"slot-none-{key}")
+                return out_p, place_x, place_y, place_w, place_h
+
+            # fit == "fill" with rad >= 0.5
+            target_im = im
+            if abs(src_ratio - box_ratio) / max(src_ratio, box_ratio) > 0.03:
+                base_long = min(2400.0, max(float(src_w), float(src_h), float(box_w), float(box_h)))
+                if box_ratio >= 1.0:
+                    target_w = max(1, int(round(base_long)))
+                    target_h = max(1, int(round(base_long / box_ratio)))
+                else:
+                    target_h = max(1, int(round(base_long)))
+                    target_w = max(1, int(round(base_long * box_ratio)))
+                target_im = im.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            rad_img = rad * (target_im.width / max(1.0, box_w))
+            rounded, clipped_rad = _apply_rounded_corners_rgba(target_im, rad_img)
+            if clipped_rad:
+                out_p = work_dir / f"slot-fill-{key}.png"
+                rounded.save(out_p, "PNG", optimize=True)
+                return out_p, box_x, box_y, box_w, box_h
+            return img_path, box_x, box_y, box_w, box_h
+    except Exception:
+        return img_path, box_x, box_y, box_w, box_h
+
+
 def _add_picture_fit(
     slide: Any,
     img_path: Path,
@@ -2141,21 +2421,33 @@ def _emit_direct_picture_with_borders(
     h: float,
     tmp_dir: Path | None = None,
 ) -> Any:
-    """Embed a direct local picture and preserve any visible CSS borders natively in PPTX."""
+    """Embed a direct local picture and preserve object-fit, object-position, rounded
+    corners, optional slot shadow, and any visible CSS borders natively in PPTX."""
     parsed_edges, uniform = _parse_item_borders(item)
+    obj_fit = str(item.get("objectFit") or "fill").strip().lower()
+    pos_x = float(item.get("posX", 0.5))
+    pos_y = float(item.get("posY", 0.5))
+    radius_px = float(item.get("radiusPx", 0.0))
+    slot_shadow = item.get("slotShadow") if isinstance(item.get("slotShadow"), dict) else None
+    apply_pic_shadow = bool(slot_shadow) and not bool(item.get("shadowOwnedByParentBox"))
+
     if uniform:
         bw, b_rgb, b_alpha, b_style = parsed_edges["top"]
         # Center stroke on the CSS border-box perimeter
         inset = min(bw * 0.5, min(w, h) * 0.25)
-        pic = _add_picture_fit(
-            slide,
+        fit_path, fx, fy, fw, fh = _prepare_fitted_picture(
             img_path,
             x + inset,
             y + inset,
             max(0.5, w - 2.0 * inset),
             max(0.5, h - 2.0 * inset),
+            object_fit=obj_fit,
+            pos_x=pos_x,
+            pos_y=pos_y,
+            radius_px=radius_px,
             tmp_dir=tmp_dir,
         )
+        pic = _add_picture_fit(slide, fit_path, fx, fy, fw, fh, tmp_dir=tmp_dir)
         if pic is not None:
             pic.line.color.rgb = b_rgb
             pic.line.width = Pt(max(0.35, bw * PT_PER_PX))
@@ -2166,22 +2458,31 @@ def _emit_direct_picture_with_borders(
             ln = pic._element.spPr.find(qn("a:ln"))
             if ln is not None:
                 _attach_alpha(ln, b_alpha)
-            _clear_shape_shadow(pic)
+            if apply_pic_shadow:
+                _apply_outer_shadow(pic, slot_shadow)
+            else:
+                _clear_shape_shadow(pic)
         return pic
 
     bt = parsed_edges["top"][0] if "top" in parsed_edges else 0.0
     br = parsed_edges["right"][0] if "right" in parsed_edges else 0.0
     bb = parsed_edges["bottom"][0] if "bottom" in parsed_edges else 0.0
     bl = parsed_edges["left"][0] if "left" in parsed_edges else 0.0
-    pic = _add_picture_fit(
-        slide,
+    fit_path, fx, fy, fw, fh = _prepare_fitted_picture(
         img_path,
         x + bl,
         y + bt,
         max(0.5, w - bl - br),
         max(0.5, h - bt - bb),
+        object_fit=obj_fit,
+        pos_x=pos_x,
+        pos_y=pos_y,
+        radius_px=radius_px,
         tmp_dir=tmp_dir,
     )
+    pic = _add_picture_fit(slide, fit_path, fx, fy, fw, fh, tmp_dir=tmp_dir)
+    if pic is not None and apply_pic_shadow:
+        _apply_outer_shadow(pic, slot_shadow)
     if pic is not None and parsed_edges:
         for side, (bw_f, b_rgb, b_alpha, b_style) in parsed_edges.items():
             if b_style in ("dashed", "dotted"):
@@ -3541,6 +3842,12 @@ def _build_slide_from_extracted(
                     ch = min(float(canvas_h), y + h) - cy
                     if cw > 1 and ch > 1:
                         _add_picture_fit(slide, out_png, cx, cy, cw, ch, tmp_dir=tmp_dir)
+                        counts["img"] += 1
+                        fg_emitted += 1
+                elif not item.get("isSvg"):
+                    local_p = resolver.resolve(item.get("src", ""))
+                    if local_p is not None:
+                        _emit_direct_picture_with_borders(slide, local_p, item, x, y, w, h, tmp_dir=tmp_dir)
                         counts["img"] += 1
                         fg_emitted += 1
         elif kind == "text":
