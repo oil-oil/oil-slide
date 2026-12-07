@@ -33,6 +33,20 @@
    - **清理裁切杂边**：每张裁切图入画前检查四边，确认未带入原参考图的页眉/页脚细线、邻列留白边条或残留字屑；若存在，向内收紧 `--bbox` 重裁或以 `object-fit: cover` 铺满相框。
    - **区分平面 2D 边框/标尺与立体 3D 透视标记**：参考图里正面平贴的 2D 框线、铭牌或线性标尺，裁切时向内避开并改用原生 HTML/CSS 与 `<img>` 边框重建；附着在立体物件透视面上的 3D 刻度或表面纹理标记则完整保留，避免生硬擦除留下修补痕。
    - **禁止悬空硬切边**：被截断的主体边缘必须三选一——贴死对应画布边缘（`top/bottom/left/right: 0`，`verify_deck.py` 以 `floating-bleed-cutout` 拦截悬空刀口）、收进显式 CSS 边框/相框（`html_to_pptx.py` 自动保留 `<img>` 的原生 PPTX 边框），或用 `--fade-edge`（纯色底加 `--matte-bg`）自然溶出。
+5. **真实产品截图/录屏留位契约（`data-media-slot`）**：
+   - 空槽态使用标准 DOM 属性输出素白圆角悬浮画板与居中浅灰引导字（禁止塞入假界面、假按钮或乱码线框）：
+```html
+<div
+  class="media-slot"
+  data-media-slot="16:9"
+  data-slot-fit="contain"
+  data-slot-label="点击或拖入产品截图"
+  style="position: relative; overflow: hidden; border-radius: 16px; background: #FFFFFF; border: 1px solid #E5E8EE; box-shadow: 0 12px 32px rgba(20, 23, 31, 0.08);"
+>
+  <span class="media-slot-placeholder">点击或拖入产品截图</span>
+</div>
+```
+   - 已填图态在容器内放入 `<img src="..." alt="..." style="width:100%;height:100%;object-fit:contain;object-position:50% 50%;display:block;" />`（支持 `object-fit: cover` / `contain` 与任意 `object-position`），隐藏或移除 `.media-slot-placeholder`，并在容器上标记 `data-slot-filled="1"`。`html_to_pptx.py` 在浏览器路径与 `--from-manifest` 无浏览器路径下均原生保留空槽圆角画板、细边框、柔和外阴影与居中可编辑引导字，以及已填图槽位的 `cover`/`contain` + `object-position` 精准裁切与父容器继承圆角遮罩。
 
 ## 二、先量测像素坐标骨架（`scripts/measure_slide_layout.py`）
 

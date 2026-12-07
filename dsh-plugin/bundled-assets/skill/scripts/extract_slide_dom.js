@@ -403,6 +403,161 @@
     let domOrder = 0;
     let fullBleedImgCount = 0;
 
+    const parseObjectPosition = (rawPos, boxW, boxH) => {
+      const clamp01 = (v) => Math.max(0.0, Math.min(1.0, v));
+      const round4 = (v) => Math.round(clamp01(v) * 10000) / 10000;
+      const s = String(rawPos || '50% 50%').trim().toLowerCase();
+      if (!s) return { posX: 0.5, posY: 0.5 };
+      const tokens = s.split(/\s+/).filter(Boolean);
+      const parseToken = (tok, dim, axis) => {
+        if (tok === 'center') return 0.5;
+        if (axis === 'x') {
+          if (tok === 'left') return 0.0;
+          if (tok === 'right') return 1.0;
+        } else {
+          if (tok === 'top') return 0.0;
+          if (tok === 'bottom') return 1.0;
+        }
+        if (tok.endsWith('%')) {
+          const pct = parseFloat(tok);
+          return Number.isFinite(pct) ? clamp01(pct / 100.0) : 0.5;
+        }
+        if (tok.endsWith('px')) {
+          const px = parseFloat(tok);
+          if (Number.isFinite(px) && dim > 0) return clamp01(px / dim);
+          return 0.5;
+        }
+        const num = parseFloat(tok);
+        return Number.isFinite(num) ? clamp01(num) : 0.5;
+      };
+      if (tokens.length === 1) {
+        const t = tokens[0];
+        if (t === 'top' || t === 'bottom') {
+          return { posX: 0.5, posY: round4(parseToken(t, boxH, 'y')) };
+        }
+        return { posX: round4(parseToken(t, boxW, 'x')), posY: 0.5 };
+      }
+      let tx = tokens[0];
+      let ty = tokens[1];
+      if ((tx === 'top' || tx === 'bottom') && (ty === 'left' || ty === 'right' || ty === 'center')) {
+        const tmp = tx; tx = ty; ty = tmp;
+      }
+      return {
+        posX: round4(parseToken(tx, boxW, 'x')),
+        posY: round4(parseToken(ty, boxH, 'y')),
+      };
+    };
+
+    const parseBoxShadow = (rawShadow, effOpacity) => {
+      if (!rawShadow || rawShadow === 'none') return null;
+      // Split comma-separated shadow layers without breaking rgba(...)
+      const layers = [];
+      let depth = 0;
+      let start = 0;
+      for (let i = 0; i < rawShadow.length; i++) {
+        const ch = rawShadow[i];
+        if (ch === '(') depth++;
+        else if (ch === ')') depth = Math.max(0, depth - 1);
+        else if (ch === ',' && depth === 0) {
+          layers.push(rawShadow.slice(start, i).trim());
+          start = i + 1;
+        }
+      }
+      layers.push(rawShadow.slice(start).trim());
+
+      const colorRe = /rgba?\([^)]+\)|#[0-9a-fA-F]{3,8}/;
+      for (const layer of layers) {
+        if (!layer || /\binset\b/i.test(layer)) continue;
+        const cm = layer.match(colorRe);
+        const colorStr = cm ? cm[0] : 'rgba(0, 0, 0, 0.16)';
+        const alpha = parseAlpha(colorStr) * (typeof effOpacity === 'number' ? effOpacity : 1.0);
+        if (alpha <= 0.005) continue;
+        const withoutColor = cm ? layer.replace(cm[0], ' ') : layer;
+        const nums = [];
+        const numRe = /([+-]?(?:\d+\.?\d*|\.\d+))px\b|(?<!\S)0(?!\S)/g;
+        let nm;
+        while ((nm = numRe.exec(withoutColor)) !== null) {
+          nums.push(nm[1] !== undefined ? parseFloat(nm[1]) : 0.0);
+        }
+        if (nums.length < 2) continue;
+        const offsetX = nums[0] || 0.0;
+        const offsetY = nums[1] || 0.0;
+        const blur = Math.max(0.0, nums[2] || 0.0);
+        const spread = nums[3] || 0.0;
+        if (Math.abs(offsetX) < 0.1 && Math.abs(offsetY) < 0.1 && blur < 0.1 && Math.abs(spread) < 0.1) {
+          continue;
+        }
+        return {
+          color: colorStr,
+          offsetX: Math.round(offsetX * 100) / 100,
+          offsetY: Math.round(offsetY * 100) / 100,
+          blur: Math.round(blur * 100) / 100,
+          spread: Math.round(spread * 100) / 100,
+          alpha: Math.round(Math.max(0.0, Math.min(1.0, alpha)) * 10000) / 10000,
+        };
+      }
+      return null;
+    };
+
+    const getInheritedSlotMeta = (el, r) => {
+      let radiusPx = 0.0;
+      let slotShadow = null;
+      let shadowOwnedByParentBox = false;
+      let inMediaSlot = false;
+      let cur = el.parentElement;
+      while (cur && cur !== slide) {
+        const acs = getComputedStyle(cur);
+        const isSlot = Boolean(cur.hasAttribute && cur.hasAttribute('data-media-slot'));
+        if (isSlot) inMediaSlot = true;
+        const clips = (
+          acs.overflow === 'hidden' ||
+          acs.overflowX === 'hidden' ||
+          acs.overflowY === 'hidden' ||
+          acs.overflow === 'clip' ||
+          acs.overflowX === 'clip' ||
+          acs.overflowY === 'clip'
+        );
+        if ((clips || isSlot) && radiusPx < 0.5) {
+          const ap = getAncestorPaddingBoxStage(cur, acs);
+          const snugAllFour = (
+            Math.abs(r.x - ap.left) <= 4.5 &&
+            Math.abs(r.y - ap.top) <= 4.5 &&
+            Math.abs((r.x + r.w) - ap.right) <= 4.5 &&
+            Math.abs((r.y + r.h) - ap.bottom) <= 4.5
+          );
+          if (snugAllFour) {
+            const prStage = toStageRect(cur.getBoundingClientRect());
+            const ancRad = parseRadiusPx(acs, prStage.w, prStage.h);
+            if (ancRad >= 0.5) {
+              const bL = acs.borderLeftStyle !== 'none' ? (parseFloat(acs.borderLeftWidth) || 0) : 0;
+              const bR = acs.borderRightStyle !== 'none' ? (parseFloat(acs.borderRightWidth) || 0) : 0;
+              const bT = acs.borderTopStyle !== 'none' ? (parseFloat(acs.borderTopWidth) || 0) : 0;
+              const bB = acs.borderBottomStyle !== 'none' ? (parseFloat(acs.borderBottomWidth) || 0) : 0;
+              const minB = Math.min(bL, bR, bT, bB);
+              radiusPx = Math.max(0.0, Math.round((ancRad - minB) * 100) / 100);
+            }
+          }
+        }
+        if (isSlot && !slotShadow) {
+          const ancEffOp = getEffectiveOpacity(cur);
+          const parsedSh = parseBoxShadow(acs.boxShadow, ancEffOp);
+          if (parsedSh) {
+            slotShadow = parsedSh;
+            const ancBgAlpha = parseAlpha(acs.backgroundColor) * ancEffOp;
+            const ancHasBorder = (
+              (acs.borderTopStyle !== 'none' && (parseFloat(acs.borderTopWidth) || 0) > 0.1 && parseAlpha(acs.borderTopColor) * ancEffOp > 0.01) ||
+              (acs.borderRightStyle !== 'none' && (parseFloat(acs.borderRightWidth) || 0) > 0.1 && parseAlpha(acs.borderRightColor) * ancEffOp > 0.01) ||
+              (acs.borderBottomStyle !== 'none' && (parseFloat(acs.borderBottomWidth) || 0) > 0.1 && parseAlpha(acs.borderBottomColor) * ancEffOp > 0.01) ||
+              (acs.borderLeftStyle !== 'none' && (parseFloat(acs.borderLeftWidth) || 0) > 0.1 && parseAlpha(acs.borderLeftColor) * ancEffOp > 0.01)
+            );
+            shadowOwnedByParentBox = Boolean(ancBgAlpha > 0.01 || ancHasBorder);
+          }
+        }
+        cur = cur.parentElement;
+      }
+      return { radiusPx, slotShadow, shadowOwnedByParentBox, inMediaSlot };
+    };
+
     const isClippedByAncestor = (el, r) => {
       let cur = el.parentElement;
       while (cur && cur !== slide) {
@@ -413,9 +568,18 @@
             return true;
           }
           if (parseRadiusPx(cs, pr.w, pr.h) >= 2.0) {
-            // Rounded parent with overflow:hidden may clip image corners
-            if (Math.abs(r.x - pr.x) < 4 || Math.abs(r.y - pr.y) < 4 || Math.abs((r.x + r.w) - (pr.x + pr.w)) < 4 || Math.abs((r.y + r.h) - (pr.y + pr.h)) < 4) {
-              return true;
+            const ap = getAncestorPaddingBoxStage(cur, cs);
+            const snugAllFour = (
+              Math.abs(r.x - ap.left) <= 4.5 &&
+              Math.abs(r.y - ap.top) <= 4.5 &&
+              Math.abs((r.x + r.w) - ap.right) <= 4.5 &&
+              Math.abs((r.y + r.h) - ap.bottom) <= 4.5
+            );
+            if (!snugAllFour) {
+              // Partial rounded-corner clip (e.g. top-half card header image) still needs capture
+              if (Math.abs(r.x - pr.x) < 4 || Math.abs(r.y - pr.y) < 4 || Math.abs((r.x + r.w) - (pr.x + pr.w)) < 4 || Math.abs((r.y + r.h) - (pr.y + pr.h)) < 4) {
+                return true;
+              }
             }
           }
         }
@@ -683,7 +847,17 @@
           if (isVisibleRect(r)) {
             if (el.complete && el.naturalWidth > 0) {
               const tf = parseTransformInfo(cs);
-              const radiusPx = parseRadiusPx(cs, r.w, r.h);
+              const ownRadiusPx = parseRadiusPx(cs, r.w, r.h);
+              const slotMeta = getInheritedSlotMeta(el, r);
+              const radiusPx = ownRadiusPx >= 0.5 ? Math.round(ownRadiusPx * 100) / 100 : slotMeta.radiusPx;
+              const rawObjectFit = (cs.objectFit || 'fill').trim().toLowerCase();
+              const objectFit = (
+                rawObjectFit === 'cover' ||
+                rawObjectFit === 'contain' ||
+                rawObjectFit === 'fill' ||
+                rawObjectFit === 'none' ||
+                rawObjectFit === 'scale-down'
+              ) ? rawObjectFit : 'fill';
               const bt = cs.borderTopStyle !== 'none' ? (parseFloat(cs.borderTopWidth) || 0) : 0;
               const br = cs.borderRightStyle !== 'none' ? (parseFloat(cs.borderRightWidth) || 0) : 0;
               const bb = cs.borderBottomStyle !== 'none' ? (parseFloat(cs.borderBottomWidth) || 0) : 0;
@@ -700,9 +874,10 @@
               );
               const contentW = Math.max(1, r.w - bl - br);
               const contentH = Math.max(1, r.h - bt - bb);
-              const natRatio = el.naturalWidth / Math.max(1, el.naturalHeight);
-              const boxRatio = contentW / contentH;
-              const ratioMismatch = Math.abs(natRatio - boxRatio) / Math.max(natRatio, boxRatio) > 0.025;
+              const { posX, posY } = parseObjectPosition(cs.objectPosition, contentW, contentH);
+              const ownShadow = parseBoxShadow(cs.boxShadow, effOpacity);
+              const slotShadow = ownShadow || slotMeta.slotShadow || null;
+              const shadowOwnedByParentBox = ownShadow ? false : slotMeta.shadowOwnedByParentBox;
               const rawSrc = el.currentSrc || el.getAttribute('src') || '';
               const attrSrc = el.getAttribute('src') || '';
               const isSvgUrl = (u) => {
@@ -713,18 +888,17 @@
                 return /\.svgz?$/i.test(clean);
               };
               const isSvg = isSvgUrl(rawSrc) || isSvgUrl(attrSrc);
+              const isRemoteHttp = /^https?:\/\//i.test(rawSrc) && !/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(rawSrc);
               const hasFilter = cs.filter && cs.filter !== 'none';
               const hasClip = (cs.clipPath && cs.clipPath !== 'none') || isClippedByAncestor(el, r);
               const needsCapture = Boolean(
                 isSvg ||
+                isRemoteHttp ||
                 tf.hasTransform ||
                 hasTransformedAncestor(el) ||
-                radiusPx >= 1.5 ||
-                ratioMismatch ||
                 hasFilter ||
                 hasClip ||
                 effOpacity < 0.99 ||
-                (cs.objectFit === 'cover' && ratioMismatch) ||
                 (r.x < -1 || r.y < -1 || r.x + r.w > canvasW + 1 || r.y + r.h > canvasH + 1)
               );
               const isFullBleedImg = (
@@ -739,12 +913,25 @@
                 naturalWidth: el.naturalWidth,
                 naturalHeight: el.naturalHeight,
                 opacity: effOpacity,
+                objectFit,
+                posX,
+                posY,
+                radiusPx,
                 rect: r,
                 needsCapture,
                 stackPath,
                 domOrder: ++domOrder,
                 motion,
               };
+              if (slotMeta.inMediaSlot) {
+                imgItem.inMediaSlot = true;
+              }
+              if (slotShadow) {
+                imgItem.slotShadow = slotShadow;
+                if (shadowOwnedByParentBox) {
+                  imgItem.shadowOwnedByParentBox = true;
+                }
+              }
               if (isSvg) {
                 imgItem.isSvg = true;
               }
@@ -1010,7 +1197,8 @@
               }, stackInfo);
             }
           } else if (bgAlpha > 0.01 || hasAnyBorder) {
-            pushItem({
+            const isMediaSlotBox = Boolean(el.hasAttribute && el.hasAttribute('data-media-slot'));
+            const boxItem = {
               kind: 'box',
               rect: r,
               backgroundColor: cs.backgroundColor,
@@ -1032,7 +1220,15 @@
               stackPath,
               domOrder: ++domOrder,
               motion,
-            }, stackInfo);
+            };
+            if (isMediaSlotBox) {
+              boxItem.isMediaSlot = true;
+              const parsedShadow = parseBoxShadow(cs.boxShadow, effOpacity);
+              if (parsedShadow) {
+                boxItem.boxShadow = parsedShadow;
+              }
+            }
+            pushItem(boxItem, stackInfo);
           }
 
           // Check ::before and ::after decorative bars/dots
@@ -1254,11 +1450,22 @@
         }
         const blockStackInfo = getStackingInfo(blockEl);
         const rotationDeg = getVisualTextRotationDeg(blockEl);
+        const slotAnc = (parentEl.closest && parentEl.closest('[data-media-slot]')) || (blockEl.closest && blockEl.closest('[data-media-slot]'));
+        const isSlotPlaceholder = Boolean(
+          slotAnc && (
+            (parentEl.closest && parentEl.closest('.media-slot-placeholder')) ||
+            (blockEl.matches && blockEl.matches('.media-slot-placeholder')) ||
+            (parentEl.closest && parentEl.closest('[class*="slot-hint"]')) ||
+            (blockEl.matches && blockEl.matches('[class*="slot-hint"]')) ||
+            align === 'center'
+          )
+        );
         blockGroups.set(blockEl, {
           blockEl,
           align,
           direction,
           rotationDeg,
+          isSlotPlaceholder,
           blockWidth: getBlockContentWidth(blockEl, bcs, Math.abs(rotationDeg) > 0.5),
           stackPath: blockStackInfo.stackPath,
           stackInfo: blockStackInfo,
@@ -1735,6 +1942,9 @@
         };
         if (group.blockWidth > 0) {
           textItem.blockWidth = Math.round(group.blockWidth * 100) / 100;
+        }
+        if (group.isSlotPlaceholder) {
+          textItem.isSlotPlaceholder = true;
         }
         if (isRotated) {
           textItem.rotationDeg = rotDeg;

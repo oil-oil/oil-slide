@@ -418,6 +418,8 @@ def evaluate_rendered_text_contrast(
     sy = img_h / float(max(1, canvas_h))
 
     for tb in text_boxes:
+        if tb.get("isSlotPlaceholder"):
+            continue
         if not isinstance(tb, dict):
             continue
         text = str(tb.get("text") or "").strip()
@@ -624,6 +626,8 @@ def evaluate_text_card_containment(
         return hits
 
     for tb in text_boxes:
+        if tb.get("isSlotPlaceholder"):
+            continue
         if not isinstance(tb, dict):
             continue
         text = str(tb.get("text") or "").strip()
@@ -1356,6 +1360,14 @@ def capture_html_slides(
                                         const ws = (cs.whiteSpace || '').toLowerCase();
                                         const isNowrap = ws.includes('nowrap') || ws === 'pre';
                                         const ord = domOrderMap.get(el) || 0;
+                                        const slotAnc = el.closest ? el.closest('[data-media-slot]') : null;
+                                        const isSlotPlaceholder = Boolean(
+                                            slotAnc && (
+                                                (el.closest && el.closest('.media-slot-placeholder')) ||
+                                                (el.closest && el.closest('[class*="slot-hint"]')) ||
+                                                (!slotAnc.querySelector('img') && (cs.textAlign === 'center' || getComputedStyle(slotAnc).justifyContent === 'center'))
+                                            )
+                                        );
                                         for (const lr of lineRects) {
                                             const lw = lr.right - lr.left;
                                             const lh = lr.bottom - lr.top;
@@ -1372,6 +1384,7 @@ def capture_html_slides(
                                                 fontSize: Math.round(fs * 10) / 10,
                                                 fontWeight: fw,
                                                 isNowrap,
+                                                isSlotPlaceholder,
                                                 ancestorCardIds,
                                                 domOrder: ord,
                                             });
@@ -1531,6 +1544,10 @@ def capture_html_slides(
                             }
                         }
 
+                        const mediaSlots = rootNode ? Array.from(rootNode.querySelectorAll('[data-media-slot]')) : [];
+                        const mediaSlotCount = mediaSlots.length;
+                        const emptyMediaSlotCount = mediaSlots.filter(s => !s.querySelector('img')).length;
+
                         return {
                             innerWidth: window.innerWidth,
                             innerHeight: window.innerHeight,
@@ -1548,6 +1565,8 @@ def capture_html_slides(
                             expensiveSvgFilters,
                             allImgSrcs,
                             domTextLen,
+                            mediaSlotCount,
+                            emptyMediaSlotCount,
                             svgCount: svgs,
                             headerRect,
                             pageNumRect,
@@ -1759,7 +1778,7 @@ def capture_html_slides(
             (int(im_info.get("w") or 0) * int(im_info.get("h") or 0)) >= 0.70 * slide_area
             for im_info in vis_imgs
         )
-        if has_full_bleed_img and dom_text_len < 2:
+        if has_full_bleed_img and dom_text_len < 2 and int(m.get("mediaSlotCount") or 0) == 0:
             issues.append(
                 f"Slide {item['slide']}: image-only-slide — full-bleed <img> covers >=70% of canvas with "
                 f"near-zero editable HTML text (domTextLen={dom_text_len}); rebuild text and labels as native HTML."
@@ -2118,6 +2137,7 @@ def audit_pptx(
     spec_path: Path | None = None,
     expected_width: int | None = None,
     expected_height: int | None = None,
+    media_slot_slides: set[int] | None = None,
 ) -> dict[str, Any]:
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
@@ -2250,7 +2270,7 @@ def audit_pptx(
             elif fl and fl not in _CROSS_PLATFORM_SAFE_FONTS and not fl.startswith("+"):
                 nonstandard_fonts.add(fname)
 
-        if text_shapes == 0:
+        if text_shapes == 0 and s_idx not in (media_slot_slides or set()):
             issues.append(f"Slide {s_idx}: no editable non-empty text frames")
 
         # T1 cover plate check
@@ -2953,6 +2973,13 @@ def extract_html_slide_text_segments(html_path: Path | None, slide_idx: int) -> 
         return []
     sec = m.group(1)
     sec = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", sec, flags=re.S | re.I)
+    if "data-media-slot" in sec:
+        sec = re.sub(
+            r"<([a-z0-9]+)\b[^>]*\bclass=[\"'][^\"']*\bmedia-slot-placeholder\b[^\"']*[\"'][^>]*>.*?</\1>",
+            "",
+            sec,
+            flags=re.S | re.I,
+        )
     parts = re.split(
         r"</?(?:div|p|h[1-6]|li|tr|td|th|header|footer|section|article|blockquote|br)\b[^>]*>",
         sec,
@@ -3380,7 +3407,18 @@ def main() -> int:
             report["compare_ref_vs_html"] = str(sheet_ref_html)
 
     if args.pptx and not args.skip_pptx:
-        audit = audit_pptx(args.pptx, args.spec, expected_width=cap_w, expected_height=cap_h)
+        slot_slides: set[int] = set()
+        if "html" in report and isinstance(report["html"], dict):
+            for s_entry in report["html"].get("slides") or []:
+                if isinstance(s_entry, dict) and int((s_entry.get("metrics") or {}).get("mediaSlotCount") or 0) > 0:
+                    slot_slides.add(int(s_entry["slide"]))
+        audit = audit_pptx(
+            args.pptx,
+            args.spec,
+            expected_width=cap_w,
+            expected_height=cap_h,
+            media_slot_slides=slot_slides or None,
+        )
         if "html" in report:
             parity_issues = check_html_pptx_image_parity(report.get("html"), audit)
             if parity_issues:
