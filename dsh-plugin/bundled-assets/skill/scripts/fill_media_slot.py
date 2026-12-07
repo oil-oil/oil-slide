@@ -232,6 +232,15 @@ def _offset_from_pos(line_starts: list[int], pos: tuple[int, int]) -> int:
     return line_starts[lineno - 1] + col
 
 
+CANVAS_RATIO_DEFAULTS: dict[str, tuple[int, int]] = {
+    "16:9": (1920, 1080),
+    "3:4": (1080, 1440),
+    "9:16": (1080, 1920),
+    "1:1": (1440, 1440),
+}
+CANVAS_DIM_RE = re.compile(r"^\s*(\d{2,5})\s*[xX×]\s*(\d{2,5})\s*$")
+
+
 class _SlideSlotParser(HTMLParser):
     """Locate exact character spans of every slide and [data-media-slot] element."""
 
@@ -245,6 +254,9 @@ class _SlideSlotParser(HTMLParser):
         self.current_slide: int | None = None
         self.slot_counts_by_slide: dict[int, int] = {}
         self.slots: list[SlotRecord] = []
+        self.canvas_width: int = 1920
+        self.canvas_height: int = 1080
+        self.ratio: str = "16:9"
 
     def _is_slide_element(self, tag: str, attrs_dict: dict[str, str | None]) -> bool:
         if self.current_slide is not None:
@@ -259,6 +271,22 @@ class _SlideSlotParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
         attrs_dict = {k.lower(): v for k, v in attrs}
+        if tag_l == "body":
+            raw_ratio = (attrs_dict.get("data-ratio") or "").strip()
+            raw_canvas = (attrs_dict.get("data-canvas") or "").strip()
+            if raw_ratio in CANVAS_RATIO_DEFAULTS:
+                self.ratio = raw_ratio
+                self.canvas_width, self.canvas_height = CANVAS_RATIO_DEFAULTS[raw_ratio]
+            m_dim = CANVAS_DIM_RE.match(raw_canvas)
+            if m_dim:
+                w, h = int(m_dim.group(1)), int(m_dim.group(2))
+                if w > 0 and h > 0:
+                    self.canvas_width, self.canvas_height = w, h
+                    if not raw_ratio:
+                        for r_key, (rw, rh) in CANVAS_RATIO_DEFAULTS.items():
+                            if rw == w and rh == h:
+                                self.ratio = r_key
+                                break
         start_idx = _offset_from_pos(self.line_starts, self.getpos())
         raw_start = self.get_starttag_text() or ""
         end_idx = start_idx + len(raw_start)
@@ -408,12 +436,22 @@ class _SlideSlotParser(HTMLParser):
         )
 
 
-def parse_deck_slots(html_text: str) -> tuple[list[int], list[SlotRecord]]:
+def parse_deck_slots_with_meta(html_text: str) -> tuple[list[int], list[SlotRecord], dict[str, Any]]:
     parser = _SlideSlotParser(html_text)
     parser.feed(html_text)
     parser.close()
     slides = parser.slides or [1]
-    return slides, parser.slots
+    meta = {
+        "ratio": parser.ratio,
+        "canvas_width": parser.canvas_width,
+        "canvas_height": parser.canvas_height,
+    }
+    return slides, parser.slots, meta
+
+
+def parse_deck_slots(html_text: str) -> tuple[list[int], list[SlotRecord]]:
+    slides, slots, _meta = parse_deck_slots_with_meta(html_text)
+    return slides, slots
 
 
 def _format_open_tag(tag: str, attrs: list[tuple[str, str | None]], updates: dict[str, str | None]) -> str:
@@ -507,10 +545,13 @@ def _build_img_tag(rel_src: str, alt: str, fit: str, position: str) -> str:
 def list_slots(deck_or_html: str | Path) -> dict[str, Any]:
     deck_dir, html_path = resolve_deck_paths(deck_or_html)
     html_text = html_path.read_text(encoding="utf-8")
-    slides, slots = parse_deck_slots(html_text)
+    slides, slots, meta = parse_deck_slots_with_meta(html_text)
     return {
         "deck_dir": str(deck_dir),
         "html_path": str(html_path),
+        "ratio": meta["ratio"],
+        "canvas_width": meta["canvas_width"],
+        "canvas_height": meta["canvas_height"],
         "slide_count": len(slides),
         "slides": slides,
         "slots": [s.to_public_dict() for s in slots],
@@ -717,7 +758,7 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
     --muted: #667085;
     --accent: #3A83EF;
     --accent-hover: #2E73DB;
-    --danger: #C93B3B;
+    --secondary-ink: #475467;
     --radius: 8px;
   }
   html, body {
@@ -772,7 +813,7 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .save-status.is-error { color: var(--danger); }
+  .save-status.is-error { color: var(--ink); font-weight: 500; }
   .slide-nav {
     display: flex;
     align-items: center;
@@ -878,7 +919,9 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
   }
   .floating-bar.is-visible { display: flex; }
   .seg-group {
+    height: 32px;
     display: inline-flex;
+    align-items: center;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -893,6 +936,10 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
     color: var(--muted);
     font-size: 12px;
     font-weight: 500;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
   }
   .seg-btn.is-active {
@@ -901,18 +948,23 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
     box-shadow: 0 1px 2px rgba(23, 27, 36, 0.08);
   }
   .bar-btn {
-    height: 30px;
-    padding: 0 10px;
+    height: 32px;
+    padding: 0 11px;
     border: 1px solid var(--border);
     border-radius: 6px;
     background: var(--surface);
     color: var(--ink);
     font-size: 12px;
     font-weight: 500;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
   }
   .bar-btn:hover { background: #F9FAFC; border-color: var(--border-strong); }
-  .bar-btn.is-danger { color: var(--danger); }
+  .bar-btn.is-secondary { color: var(--secondary-ink); }
+  .bar-btn.is-secondary:hover { color: var(--ink); background: #F2F4F7; border-color: var(--border-strong); }
   .bar-btn.is-primary {
     border-color: var(--accent);
     background: var(--accent);
@@ -991,7 +1043,7 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
   <button type="button" class="bar-btn is-primary" id="barUploadBtn">选择图片</button>
   <button type="button" class="bar-btn" id="barReplaceBtn">替换</button>
-  <button type="button" class="bar-btn is-danger" id="barClearBtn">清空</button>
+  <button type="button" class="bar-btn is-secondary" id="barClearBtn">清空</button>
   <span class="bar-hint" id="dragHint">拖拽图片可微调位置</span>
 </div>
 
@@ -1010,6 +1062,7 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
   let toastTimer = null;
   let dragState = null;
 
+  const stageFrame = document.getElementById('stageFrame');
   const deckFrame = document.getElementById('deckFrame');
   const slideNav = document.getElementById('slideNav');
   const saveStatus = document.getElementById('saveStatus');
@@ -1366,11 +1419,6 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
           cursor: grabbing !important;
         }
         .media-slot-placeholder {
-          font-size: 30px;
-          font-weight: 300;
-          color: #848E9D;
-          letter-spacing: 0.02em;
-          text-align: center;
           user-select: none;
           pointer-events: none;
         }
@@ -1503,13 +1551,14 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
     selectedSlot = null;
     hideFloatingBar();
     renderNav();
-    const win = deckFrame.contentWindow;
-    if (win && typeof win.goToSlide === 'function') {
-      win.goToSlide(slideNum);
-      updateSelectionVisuals();
-      return;
-    }
     deckFrame.src = `${BOOT.deckHtmlUrl}?slide=${slideNum}`;
+  }
+
+  function applyStageAspect() {
+    const cw = Number(deckState.canvas_width) || 1920;
+    const ch = Number(deckState.canvas_height) || 1080;
+    stageFrame.style.aspectRatio = `${cw} / ${ch}`;
+    stageFrame.style.width = `min(100%, calc((100vh - 120px) * ${cw} / ${ch}))`;
   }
 
   // Parent-level events
@@ -1586,6 +1635,7 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
   });
 
   deckFrame.addEventListener('load', wireIframe);
+  applyStageAspect();
   renderNav();
   updateSummaryStatus('');
   deckFrame.src = `${BOOT.deckHtmlUrl}?slide=${currentSlide}`;
@@ -1606,6 +1656,21 @@ class SlotServerContext:
         self.html_rel_url = "/deck/" + Path(os.path.relpath(self.html_path, self.deck_dir)).as_posix()
 
 
+def _parse_positive_int(body: dict[str, Any], key: str) -> int:
+    raw = body.get(key)
+    if isinstance(raw, bool) or raw is None:
+        raise SlotError(f"Invalid '{key}': expected a positive integer.", 400)
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+    else:
+        raise SlotError(f"Invalid '{key}': expected a positive integer.", 400)
+    if val <= 0:
+        raise SlotError(f"Invalid '{key}': must be >= 1.", 400)
+    return val
+
+
 def _make_handler(ctx: SlotServerContext) -> type[BaseHTTPRequestHandler]:
     class SlotRequestHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1617,6 +1682,7 @@ def _make_handler(ctx: SlotServerContext) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
 
@@ -1631,6 +1697,7 @@ def _make_handler(ctx: SlotServerContext) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
@@ -1777,8 +1844,8 @@ def _make_handler(ctx: SlotServerContext) -> type[BaseHTTPRequestHandler]:
             try:
                 body = self._read_json_body()
                 if path == "/api/fill":
-                    slide = int(body.get("slide", 0))
-                    slot = int(body.get("slot", 0))
+                    slide = _parse_positive_int(body, "slide")
+                    slot = _parse_positive_int(body, "slot")
                     filename = str(body.get("filename") or "image.png")
                     b64 = str(body.get("data_base64") or "")
                     if not b64:
@@ -1802,8 +1869,8 @@ def _make_handler(ctx: SlotServerContext) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/style":
-                    slide = int(body.get("slide", 0))
-                    slot = int(body.get("slot", 0))
+                    slide = _parse_positive_int(body, "slide")
+                    slot = _parse_positive_int(body, "slot")
                     with ctx.lock:
                         result = update_slot_style(
                             ctx.html_path,
@@ -1816,8 +1883,8 @@ def _make_handler(ctx: SlotServerContext) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/clear":
-                    slide = int(body.get("slide", 0))
-                    slot = int(body.get("slot", 0))
+                    slide = _parse_positive_int(body, "slide")
+                    slot = _parse_positive_int(body, "slot")
                     with ctx.lock:
                         result = clear_slot(ctx.html_path, slide=slide, slot=slot)
                     self._send_json(HTTPStatus.OK, {"ok": True, "slot": result})

@@ -292,11 +292,23 @@ class TestFillMediaSlotServer(unittest.TestCase):
         status, _, _ = self._request("/api/state", headers={"X-Oil-Token": "wrong-token"})
         self.assertEqual(status, 403)
 
-        # Valid token on root -> 200 + Set-Cookie
+        # Valid token on root -> 200 + Set-Cookie + nosniff + no red danger style
         status, body, hdrs = self._request(f"/?token={self.ctx.token}")
         self.assertEqual(status, 200)
         self.assertIn(b"Oil Slide", body)
         self.assertIn("oil_slot_token=", hdrs.get("Set-Cookie", ""))
+        self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+        self.assertNotIn(b"#C93B3B", body)
+        self.assertNotIn(b"is-danger", body)
+
+        # JSON API and static /deck/* responses also send X-Content-Type-Options: nosniff
+        status, _, api_hdrs = self._request("/api/state", headers={"X-Oil-Token": self.ctx.token})
+        self.assertEqual(status, 200)
+        self.assertEqual(api_hdrs.get("X-Content-Type-Options"), "nosniff")
+
+        status, _, deck_hdrs = self._request(f"/deck/web/index.html?token={self.ctx.token}")
+        self.assertEqual(status, 200)
+        self.assertEqual(deck_hdrs.get("X-Content-Type-Options"), "nosniff")
 
         # Path traversal attempts with valid token -> 403
         for bad_path in (
@@ -366,6 +378,62 @@ class TestFillMediaSlotServer(unittest.TestCase):
         self.assertEqual(status, 200)
         disk_html = self.html_path.read_text(encoding="utf-8")
         self.assertIn('<span class="media-slot-placeholder">左侧旧版界面</span>', disk_html)
+
+    def test_invalid_slide_or_slot_params_return_400_not_500(self) -> None:
+        hdrs = {"X-Oil-Token": self.ctx.token}
+        for endpoint in ("/api/style", "/api/clear", "/api/fill"):
+            for bad_payload in (
+                {"slide": "bad", "slot": 1},
+                {"slide": 1, "slot": "abc"},
+                {"slide": 0, "slot": 1},
+                {"slide": -2, "slot": 1},
+                {"slide": True, "slot": 1},
+                {"slide": 1},
+            ):
+                status, body, _ = self._request(endpoint, method="POST", headers=hdrs, json_body=bad_payload)
+                self.assertEqual(status, 400, f"{endpoint} with {bad_payload} returned {status}: {body!r}")
+
+    def test_list_slots_parses_multiratio_canvas_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            # 3:4 portrait with both data-ratio and data-canvas
+            p_34 = td / "portrait.html"
+            p_34.write_text(
+                '<!DOCTYPE html><html><body data-ratio="3:4" data-canvas="1080x1440">'
+                '<section class="slide" data-slide="1"><div data-media-slot="3:4"></div></section>'
+                "</body></html>",
+                encoding="utf-8",
+            )
+            info_34 = fms.list_slots(p_34)
+            self.assertEqual(info_34["ratio"], "3:4")
+            self.assertEqual(info_34["canvas_width"], 1080)
+            self.assertEqual(info_34["canvas_height"], 1440)
+
+            # 9:16 with only data-canvas
+            p_916 = td / "vertical.html"
+            p_916.write_text(
+                '<!DOCTYPE html><html><body data-canvas="1080x1920">'
+                '<section class="slide" data-slide="1"><div data-media-slot="9:16"></div></section>'
+                "</body></html>",
+                encoding="utf-8",
+            )
+            info_916 = fms.list_slots(p_916)
+            self.assertEqual(info_916["ratio"], "9:16")
+            self.assertEqual(info_916["canvas_width"], 1080)
+            self.assertEqual(info_916["canvas_height"], 1920)
+
+            # 1:1 with only data-ratio
+            p_11 = td / "square.html"
+            p_11.write_text(
+                '<!DOCTYPE html><html><body data-ratio="1:1">'
+                '<section class="slide" data-slide="1"><div data-media-slot="1:1"></div></section>'
+                "</body></html>",
+                encoding="utf-8",
+            )
+            info_11 = fms.list_slots(p_11)
+            self.assertEqual(info_11["ratio"], "1:1")
+            self.assertEqual(info_11["canvas_width"], 1440)
+            self.assertEqual(info_11["canvas_height"], 1440)
 
 
 if __name__ == "__main__":
