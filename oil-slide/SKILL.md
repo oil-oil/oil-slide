@@ -49,7 +49,7 @@ metadata:
 ### 门禁 3：真实素材优先与旧 PPT 翻新
 - 优先把官网实图、用户截图或照片直接入画（氛围融合或净槽位原图直贴），不用占位框替代；翻新已有 `.pptx` 时先运行 `scripts/extract_pptx.py` 拆出文字、表格、备注与嵌入式原图到 `<deck>/assets/media/` 复用。
 
-- **真实产品截图/录屏留位**：当用户明确要求为真实截图、录屏或实拍留出展示位时，阶段一渲染为素白（或与页面配色一致的干净浅色）圆角悬浮画板，内部 100% 素净留空、居中仅放一行极淡灰引导字（如 `16:9 · 产品实拍留位`），严禁编造假软件界面、乱码按钮、假图表或密集卡片；阶段二使用标准 `data-media-slot` 契约输出可编辑槽位（详见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)）。
+- **真实产品截图/录屏智能留位（三段边界）**：① **已有真实截图/实拍**（用户已提供或官网抓取到清晰实图）直接原图入画，绝不画蛇添足留空框；② **需展示自家产品/软件真实操作界面、录屏演示或特定实拍但暂未提供截图**时，**默认主动**在阶段一渲染为素白（或与页面配色一致的干净浅色）圆角悬浮留位画板（内部 100% 素净留空、居中仅放一行极淡灰引导字如 `16:9 · 产品实拍留位`，保持大屏海报比例与呼吸留白，严禁编造假软件界面、乱码按钮、假仪表盘或密集卡片），阶段二输出标准 `data-media-slot` 可编辑槽位；③ **概念隐喻 / 通用插画 / 情绪配图页**正常走 AI 生图，不滥用占位框。交付含 `data-media-slot` 的本地幻灯片后，可用 `scripts/fill_media_slot.py` 一行填图，或加 `--serve` 打开本地浏览器点击/拖入/`⌘V` 粘贴截图并一键重编 `.pptx`（详见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)）。
 
 - **讲具体对象先认人认物**：人物、组合、品牌、学校、城市、活动类演示，封面和重点页须用真实标识、照片或代表作；素材太小、太乱或合照时，用图生图提取单人、放大或换干净背景，严格保持相貌一致。不画真人的脸、不重画 logo；找不到真拍可用背影、剪影、现场或物件。
 
@@ -159,6 +159,7 @@ metadata:
 | [deck_shell.py](scripts/deck_shell.py) | 确定性组装无缝 HTML 舞台（16:9 / 3:4 / 9:16 / 1:1） |
 | [html_to_pptx.py](scripts/html_to_pptx.py) | HTML→原生 `.pptx` 编译器（0.5 pt/px，自动设尺寸、锁定 `<p:bg>` 并写入演讲者备注） |
 | [verify_deck.py](scripts/verify_deck.py) | `--skip-pptx` 快速 HTML 核验、`--slides` 增量核验与 HTML/PPTX 对比 |
+| [fill_media_slot.py](scripts/fill_media_slot.py) | 本地槽位填图 CLI 与 `--serve` 交互画布（点击/拖入/`⌘V` 粘贴与一键重编 `.pptx`） |
 | [export_images.py](scripts/export_images.py) | 校验画幅与分辨率，导出 `dist/images/01..NN.png` 与 `dist/images.zip` |
 | [render_gradient.py](scripts/render_gradient.py) | 无色带平滑渐变底图生成（可选） |
 | [oiloil-connect.mjs](scripts/oiloil-connect.mjs) | 工作区文件夹连接器与本地 MCP stdio 服务（Node 22+ 零依赖） |
