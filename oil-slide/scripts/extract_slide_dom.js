@@ -84,6 +84,55 @@
       return Math.max(...vals);
     };
 
+    const analyzeRadiusInfo = (cs, w, h) => {
+      const rawCorners = [
+        cs.borderTopLeftRadius,
+        cs.borderTopRightRadius,
+        cs.borderBottomRightRadius,
+        cs.borderBottomLeftRadius,
+      ];
+      const rxList = [];
+      const ryList = [];
+      let isElliptical = false;
+      for (const raw of rawCorners) {
+        if (!raw) {
+          rxList.push(0);
+          ryList.push(0);
+          continue;
+        }
+        const toks = String(raw).trim().split(/\s+/).filter(Boolean);
+        const t1 = toks[0] || '0';
+        const t2 = toks[1] || '';
+        const rx = t1.endsWith('%') ? (parseFloat(t1) / 100.0) * w : (parseFloat(t1) || 0);
+        let ry;
+        if (t2) {
+          ry = t2.endsWith('%') ? (parseFloat(t2) / 100.0) * h : (parseFloat(t2) || 0);
+        } else if (t1.endsWith('%')) {
+          ry = (parseFloat(t1) / 100.0) * h;
+        } else {
+          ry = rx;
+        }
+        const crx = Math.max(0, Math.min(rx, w * 0.5));
+        const cry = Math.max(0, Math.min(ry, h * 0.5));
+        rxList.push(crx);
+        ryList.push(cry);
+        if (Math.abs(crx - cry) >= 0.5) {
+          isElliptical = true;
+        }
+      }
+      const maxRx = Math.max(...rxList);
+      const minRx = Math.min(...rxList);
+      const maxRy = Math.max(...ryList);
+      const minRy = Math.min(...ryList);
+      const isNonUniform = (maxRx - minRx) >= 0.5 || (maxRy - minRy) >= 0.5;
+      return {
+        maxRadius: Math.max(maxRx, maxRy),
+        isNonUniform,
+        isElliptical,
+        needsComplexRadius: isNonUniform || isElliptical,
+      };
+    };
+
     const isControlOrIgnored = (el) => {
       if (!el || el.nodeType !== 1) return true;
       const tag = el.tagName.toUpperCase();
@@ -501,6 +550,7 @@
 
     const getInheritedSlotMeta = (el, r) => {
       let radiusPx = 0.0;
+      let complexRadius = false;
       let slotShadow = null;
       let shadowOwnedByParentBox = false;
       let inMediaSlot = false;
@@ -527,6 +577,7 @@
           );
           if (snugAllFour) {
             const prStage = toStageRect(cur.getBoundingClientRect());
+            const ancRadInfo = analyzeRadiusInfo(acs, prStage.w, prStage.h);
             const ancRad = parseRadiusPx(acs, prStage.w, prStage.h);
             if (ancRad >= 0.5) {
               const bL = acs.borderLeftStyle !== 'none' ? (parseFloat(acs.borderLeftWidth) || 0) : 0;
@@ -535,6 +586,7 @@
               const bB = acs.borderBottomStyle !== 'none' ? (parseFloat(acs.borderBottomWidth) || 0) : 0;
               const minB = Math.min(bL, bR, bT, bB);
               radiusPx = Math.max(0.0, Math.round((ancRad - minB) * 100) / 100);
+              complexRadius = ancRadInfo.needsComplexRadius;
             }
           }
         }
@@ -555,7 +607,7 @@
         }
         cur = cur.parentElement;
       }
-      return { radiusPx, slotShadow, shadowOwnedByParentBox, inMediaSlot };
+      return { radiusPx, complexRadius, slotShadow, shadowOwnedByParentBox, inMediaSlot };
     };
 
     const isClippedByAncestor = (el, r) => {
@@ -847,9 +899,11 @@
           if (isVisibleRect(r)) {
             if (el.complete && el.naturalWidth > 0) {
               const tf = parseTransformInfo(cs);
+              const ownRadInfo = analyzeRadiusInfo(cs, r.w, r.h);
               const ownRadiusPx = parseRadiusPx(cs, r.w, r.h);
               const slotMeta = getInheritedSlotMeta(el, r);
               const radiusPx = ownRadiusPx >= 0.5 ? Math.round(ownRadiusPx * 100) / 100 : slotMeta.radiusPx;
+              const hasComplexRadius = (ownRadiusPx >= 0.5 && ownRadInfo.needsComplexRadius) || (ownRadiusPx < 0.5 && slotMeta.complexRadius);
               const rawObjectFit = (cs.objectFit || 'fill').trim().toLowerCase();
               const objectFit = (
                 rawObjectFit === 'cover' ||
@@ -891,6 +945,7 @@
               const isRemoteHttp = /^https?:\/\//i.test(rawSrc) && !/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(rawSrc);
               const hasFilter = cs.filter && cs.filter !== 'none';
               const hasClip = (cs.clipPath && cs.clipPath !== 'none') || isClippedByAncestor(el, r);
+              const hasOwnRoundedBorder = hasAnyBorder && ownRadiusPx >= 1.5;
               const needsCapture = Boolean(
                 isSvg ||
                 isRemoteHttp ||
@@ -898,6 +953,8 @@
                 hasTransformedAncestor(el) ||
                 hasFilter ||
                 hasClip ||
+                hasComplexRadius ||
+                hasOwnRoundedBorder ||
                 effOpacity < 0.99 ||
                 (r.x < -1 || r.y < -1 || r.x + r.w > canvasW + 1 || r.y + r.h > canvasH + 1)
               );
@@ -1457,7 +1514,7 @@
             (blockEl.matches && blockEl.matches('.media-slot-placeholder')) ||
             (parentEl.closest && parentEl.closest('[class*="slot-hint"]')) ||
             (blockEl.matches && blockEl.matches('[class*="slot-hint"]')) ||
-            align === 'center'
+            (!slotAnc.querySelector('img') && align === 'center')
           )
         );
         blockGroups.set(blockEl, {

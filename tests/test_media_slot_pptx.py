@@ -379,6 +379,116 @@ class TestMediaSlotPptx(unittest.TestCase):
             pic1_ratio = pics[1].width / float(pics[1].height)
             self.assertAlmostEqual(pic1_ratio, 360.0 / 640.0, places=2)
 
+    def test_non_uniform_radius_ellipse_and_own_rounded_border_keep_needs_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            assets_dir = td / "assets"
+            web_dir = td / "web"
+            dist_dir = td / "dist"
+            assets_dir.mkdir(parents=True)
+            web_dir.mkdir(parents=True)
+            dist_dir.mkdir(parents=True)
+
+            img_path = assets_dir / "card.png"
+            Image.new("RGB", (400, 300), (40, 120, 220)).save(img_path, "PNG")
+
+            html_text = ds.assemble_deck_html(
+                slides=[
+                    {
+                        "slide_number": 1,
+                        "bg": "#F7F8FA",
+                        "css": (
+                            ".h1 { position:absolute; left:80px; top:48px; font-size:48px; color:#141C27; margin:0; }"
+                            ".top-round { position:absolute; left:80px; top:160px; width:400px; height:300px; border-radius:24px 24px 0 0; display:block; }"
+                            ".ellipse-img { position:absolute; left:540px; top:160px; width:400px; height:240px; border-radius:50%; display:block; }"
+                            ".own-border-round { position:absolute; left:1000px; top:160px; width:400px; height:300px; border:4px solid #3A83EF; border-radius:20px; display:block; }"
+                        ),
+                        "html": (
+                            '<h1 class="h1">Complex Radius Regression</h1>'
+                            '<img class="top-round" src="../assets/card.png" alt="top-round" />'
+                            '<img class="ellipse-img" src="../assets/card.png" alt="ellipse" />'
+                            '<img class="own-border-round" src="../assets/card.png" alt="own-border-round" />'
+                        ),
+                    }
+                ],
+                theme={"title": "Complex Radius Regression", "bg": "#F7F8FA"},
+            )
+            html_path = web_dir / "index.html"
+            html_path.write_text(html_text, encoding="utf-8")
+
+            manifest = h2p.extract_manifest_from_html(html_path)
+            imgs = [it for it in manifest["slides"][0]["items"] if it.get("kind") == "img"]
+            self.assertEqual(len(imgs), 3, msg=imgs)
+            for it in imgs:
+                self.assertTrue(it["needsCapture"], msg=it)
+
+            pptx_path = dist_dir / "complex-radius.pptx"
+            res = h2p.compile_html_to_pptx(html_path, pptx_path, do_audit=True)
+            self.assertTrue(res["ok"], msg=res)
+            prs = Presentation(str(pptx_path))
+            pics = [sh for sh in prs.slides[0].shapes if sh.shape_type == MSO_SHAPE_TYPE.PICTURE]
+            self.assertEqual(len(pics), 3)
+            # First picture has 24px 24px 0 0: top corners transparent, bottom corners opaque
+            with Image.open(io.BytesIO(pics[0].image.blob)) as im0:
+                rgba0 = im0.convert("RGBA")
+                w0, h0 = rgba0.size
+                self.assertLess(rgba0.getpixel((0, 0))[3], 25)
+                self.assertLess(rgba0.getpixel((w0 - 1, 0))[3], 25)
+                self.assertGreater(rgba0.getpixel((0, h0 - 1))[3], 230)
+                self.assertGreater(rgba0.getpixel((w0 - 1, h0 - 1))[3], 230)
+
+    def test_fill_narrow_tall_cap_exif_transpose_and_verify_deck_non_dict_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            # 1. Narrow tall box with wide image caps both dimensions <= 2400
+            wide = td / "wide.png"
+            Image.new("RGB", (2000, 1000), (80, 140, 210)).save(wide, "PNG")
+            out_fill, _, _, _, _ = h2p._prepare_fitted_picture(
+                wide,
+                0.0,
+                0.0,
+                100.0,
+                1200.0,
+                object_fit="fill",
+                radius_px=16.0,
+                tmp_dir=td,
+            )
+            with Image.open(out_fill) as im_fill:
+                self.assertLessEqual(max(im_fill.size), 2400)
+
+            # 2. EXIF Orientation=6 JPEG in contain mode writes transposed upright image
+            exif_jpg = td / "exif6.jpg"
+            im_raw = Image.new("RGB", (400, 200), (200, 80, 60))
+            exif = im_raw.getexif()
+            exif[274] = 6  # Rotate 90 CW -> transposed becomes 200x400
+            im_raw.save(exif_jpg, "JPEG", exif=exif)
+            out_exif, _, _, fw, fh = h2p._prepare_fitted_picture(
+                exif_jpg,
+                0.0,
+                0.0,
+                800.0,
+                400.0,
+                object_fit="contain",
+                radius_px=0.0,
+                tmp_dir=td,
+            )
+            self.assertNotEqual(out_exif.resolve(), exif_jpg.resolve())
+            self.assertAlmostEqual(fw / fh, 0.5, places=2)
+            with Image.open(out_exif) as im_out:
+                self.assertEqual(im_out.size, (200, 400))
+
+            # 3. verify_deck defensive non-dict entries in text_boxes do not raise AttributeError
+            shot = td / "shot.png"
+            Image.new("RGB", (1920, 1080), (255, 255, 255)).save(shot, "PNG")
+            blocks, warns = vd.evaluate_rendered_text_contrast(shot, ["not-a-dict", None])  # type: ignore[list-item]
+            self.assertEqual(blocks, [])
+            self.assertEqual(warns, [])
+            ov = vd.evaluate_text_card_containment(
+                ["not-a-dict"],  # type: ignore[list-item]
+                [{"id": "c1", "x": 0, "y": 0, "w": 500, "h": 500}],
+            )
+            self.assertEqual(ov, [])
+
 
 if __name__ == "__main__":
     unittest.main()

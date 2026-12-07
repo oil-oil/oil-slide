@@ -418,9 +418,9 @@ def evaluate_rendered_text_contrast(
     sy = img_h / float(max(1, canvas_h))
 
     for tb in text_boxes:
-        if tb.get("isSlotPlaceholder"):
-            continue
         if not isinstance(tb, dict):
+            continue
+        if tb.get("isSlotPlaceholder"):
             continue
         text = str(tb.get("text") or "").strip()
         if not text:
@@ -626,9 +626,9 @@ def evaluate_text_card_containment(
         return hits
 
     for tb in text_boxes:
-        if tb.get("isSlotPlaceholder"):
-            continue
         if not isinstance(tb, dict):
+            continue
+        if tb.get("isSlotPlaceholder"):
             continue
         text = str(tb.get("text") or "").strip()
         if len(text) < 2:

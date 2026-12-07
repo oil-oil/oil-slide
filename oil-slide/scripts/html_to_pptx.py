@@ -2222,16 +2222,19 @@ def _prepare_fitted_picture(
     if not img_path.is_file() or box_w <= 0.2 or box_h <= 0.2:
         return img_path, box_x, box_y, box_w, box_h
 
-    work_dir = tmp_dir if tmp_dir is not None else img_path.parent
+    work_dir = tmp_dir if tmp_dir is not None else Path(tempfile.gettempdir())
     work_dir.mkdir(parents=True, exist_ok=True)
+    st = img_path.stat()
     key_raw = (
-        f"{img_path.resolve()}|{img_path.stat().st_size}|{fit}|"
+        f"{img_path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{fit}|"
         f"{px:.4f}|{py:.4f}|{box_w:.2f}|{box_h:.2f}|{rad:.2f}"
     )
     key = hashlib.sha1(key_raw.encode("utf-8", errors="ignore")).hexdigest()[:14]
 
     try:
         with Image.open(img_path) as raw_im:
+            raw_exif_orient = raw_im.getexif().get(274, 1) if hasattr(raw_im, "getexif") else 1
+            exif_transposed = raw_exif_orient not in (None, 1)
             im = ImageOps.exif_transpose(raw_im)
             src_w, src_h = im.size
             if src_w <= 0 or src_h <= 0:
@@ -2294,6 +2297,9 @@ def _prepare_fitted_picture(
                         out_p = work_dir / f"slot-contain-{key}.png"
                         rounded.save(out_p, "PNG", optimize=True)
                         return out_p, place_x, place_y, fit_w, fit_h
+                if exif_transposed:
+                    out_p = _save_optimal_pptx_image(im, work_dir, f"slot-contain-exif-{key}")
+                    return out_p, place_x, place_y, fit_w, fit_h
                 return img_path, place_x, place_y, fit_w, fit_h
 
             if fit == "none":
@@ -2332,6 +2338,9 @@ def _prepare_fitted_picture(
                     cropped.save(out_p, "PNG", optimize=True)
                     return out_p, place_x, place_y, place_w, place_h
                 if c_l == 0 and c_t == 0 and c_r == src_w and c_b == src_h:
+                    if exif_transposed:
+                        out_p = _save_optimal_pptx_image(im, work_dir, f"slot-none-exif-{key}")
+                        return out_p, place_x, place_y, place_w, place_h
                     return img_path, place_x, place_y, place_w, place_h
                 out_p = _save_optimal_pptx_image(cropped, work_dir, f"slot-none-{key}")
                 return out_p, place_x, place_y, place_w, place_h
@@ -2339,8 +2348,13 @@ def _prepare_fitted_picture(
             # fit == "fill" with rad >= 0.5
             target_im = im
             if abs(src_ratio - box_ratio) / max(src_ratio, box_ratio) > 0.03:
-                target_w = max(1, min(2400, int(round(max(src_w, box_w)))))
-                target_h = max(1, int(round(target_w / box_ratio)))
+                base_long = min(2400.0, max(float(src_w), float(src_h), float(box_w), float(box_h)))
+                if box_ratio >= 1.0:
+                    target_w = max(1, int(round(base_long)))
+                    target_h = max(1, int(round(base_long / box_ratio)))
+                else:
+                    target_h = max(1, int(round(base_long)))
+                    target_w = max(1, int(round(base_long * box_ratio)))
                 target_im = im.resize((target_w, target_h), Image.Resampling.LANCZOS)
             rad_img = rad * (target_im.width / max(1.0, box_w))
             rounded, clipped_rad = _apply_rounded_corners_rgba(target_im, rad_img)
