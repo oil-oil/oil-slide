@@ -30,11 +30,18 @@
       document.querySelector('.stage') ||
       document.body;
 
+    const isVis = (el) => { try { return !!el && getComputedStyle(el).display !== 'none'; } catch (_e) { return Boolean(el); } };
+    const byData = Array.from(document.querySelectorAll('.slide[data-slide], section[data-slide]'));
+    const allSlides = byData.length ? byData : Array.from(document.querySelectorAll('section.slide, .slide'));
+    const activeSlide = allSlides.find((el) => (el.classList.contains('is-active') || el.classList.contains('active')) && isVis(el)) || null;
+    const visSlides = allSlides.filter(isVis);
+    const idxNum = Number(slideIdx);
+    const orderedSlide = (Number.isInteger(idxNum) && idxNum >= 1 && idxNum <= allSlides.length) ? allSlides[idxNum - 1] : null;
+    const attrSlide = document.querySelector(`.slide[data-slide="${slideIdx}"]`) || document.querySelector(`[data-slide="${slideIdx}"]`);
     const slide =
-      document.querySelector(`.slide[data-slide="${slideIdx}"]`) ||
-      document.querySelector(`[data-slide="${slideIdx}"]`) ||
-      document.querySelector('.slide.is-active, .slide.active') ||
-      stage;
+      (activeSlide && visSlides.length <= 1 ? activeSlide : null) ||
+      (orderedSlide && isVis(orderedSlide) ? orderedSlide : null) ||
+      activeSlide || orderedSlide || attrSlide || stage;
 
     const stageRect = slide.getBoundingClientRect();
     const rawW = Array.isArray(arg) ? arg[1] : (isObjArg ? arg.canvasW : 0);

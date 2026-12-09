@@ -1606,6 +1606,21 @@ def _emit_table_item(slide: Any, item: dict[str, Any], *, font_profile: str = "a
     return tbl_shape
 
 
+_RESOLVE_SLIDE_JS = (
+    "((idx) => {"
+    "const isVis = (el) => { if (!el) return false; try { return getComputedStyle(el).display !== 'none'; } catch (_e) { return true; } };"
+    "const byData = Array.from(document.querySelectorAll('.slide[data-slide], section[data-slide]'));"
+    "const all = byData.length ? byData : Array.from(document.querySelectorAll('section.slide, .slide'));"
+    "const act = all.find((el) => (el.classList.contains('is-active') || el.classList.contains('active')) && isVis(el)) || null;"
+    "const vis = all.filter(isVis);"
+    "const n = Number(idx);"
+    "const ord = (Number.isInteger(n) && n >= 1 && n <= all.length) ? all[n - 1] : null;"
+    "const attr = document.querySelector(`.slide[data-slide=\"${idx}\"]`) || document.querySelector(`[data-slide=\"${idx}\"]`);"
+    "return (act && vis.length <= 1 ? act : null) || (ord && isVis(ord) ? ord : null) || act || ord || attr || null;"
+    "})"
+)
+
+
 def _capture_element_png(
     page: Any,
     slide_idx: int,
@@ -1624,10 +1639,7 @@ def _capture_element_png(
     # Isolate ONLY the target element (hide active slide + all siblings so overlapping z-layers never bleed into capture)
     sl_rect = page.evaluate(
         """([idx, sel, hideChildren]) => {
-            const sl = document.querySelector(`.slide[data-slide="${idx}"]`) ||
-                       document.querySelector(`[data-slide="${idx}"]`) ||
-                       document.querySelector('.slide.is-active, .slide.active') ||
-                       document.body;
+            const sl = (__RESOLVE_SLIDE__)(idx) || document.body;
             const el = document.querySelector(sel);
             if (!el) return null;
             window.__h2pIso = {
@@ -1683,7 +1695,7 @@ def _capture_element_png(
             }
             const r = sl.getBoundingClientRect();
             return { x: r.left, y: r.top, w: r.width, h: r.height };
-        }""",
+        }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
         [slide_idx, sel, hide_children],
     )
     try:
@@ -1770,9 +1782,7 @@ def _capture_slide_bg_with_bottom_img(page: Any, slide_idx: int, capture_id: str
     sel = f'[data-h2p-id="{capture_id}"]'
     page.evaluate(
         """([idx, sel]) => {
-            const sl = document.querySelector(`.slide[data-slide="${idx}"]`) ||
-                       document.querySelector(`[data-slide="${idx}"]`) ||
-                       document.querySelector('.slide.is-active, .slide.active');
+            const sl = (__RESOLVE_SLIDE__)(idx);
             const target = document.querySelector(sel);
             if (!sl || !target) return;
             const keep = new Set();
@@ -1787,7 +1797,7 @@ def _capture_slide_bg_with_bottom_img(page: Any, slide_idx: int, capture_id: str
                 window.__h2pBgImgHidden.push([el, el.style.visibility]);
                 el.style.visibility = 'hidden';
             }
-        }""",
+        }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
         [slide_idx, sel],
     )
     try:
@@ -3585,16 +3595,14 @@ def _build_slide_from_extracted(
                 cand_bg = tmp_dir / f"s{s_idx}-bg.png"
                 page.evaluate(
                     """(idx) => {
-                        const sl = document.querySelector(`.slide[data-slide="${idx}"]`) ||
-                                   document.querySelector(`[data-slide="${idx}"]`) ||
-                                   document.querySelector('.slide.is-active, .slide.active');
+                        const sl = (__RESOLVE_SLIDE__)(idx);
                         if (!sl) return;
                         sl.__h2pBgHidden = [];
                         for (const ch of Array.from(sl.children)) {
                             sl.__h2pBgHidden.push([ch, ch.style.visibility]);
                             ch.style.visibility = 'hidden';
                         }
-                    }""",
+                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
                     s_idx,
                 )
                 try:
@@ -3602,15 +3610,13 @@ def _build_slide_from_extracted(
                 finally:
                     page.evaluate(
                         """(idx) => {
-                            const sl = document.querySelector(`.slide[data-slide="${idx}"]`) ||
-                                       document.querySelector(`[data-slide="${idx}"]`) ||
-                                       document.querySelector('.slide.is-active, .slide.active');
+                            const sl = (__RESOLVE_SLIDE__)(idx);
                             if (!sl) return;
                             for (const [ch, prev] of (sl.__h2pBgHidden || [])) {
                                 ch.style.visibility = prev;
                             }
                             delete sl.__h2pBgHidden;
-                        }""",
+                        }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
                         s_idx,
                     )
                 if cand_bg.is_file():
@@ -4508,10 +4514,7 @@ _WAIT_FOR_SLIDE_READY_JS = """async (slideIdx) => {
     if (document.fonts && document.fonts.ready) {
         await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
     }
-    const activeSlide =
-        document.querySelector(`.slide[data-slide="${slideIdx}"]`) ||
-        document.querySelector(`[data-slide="${slideIdx}"]`) ||
-        document.querySelector('.slide.is-active, .slide.active');
+    const activeSlide = (__RESOLVE_SLIDE__)(slideIdx);
     const slideImgs = activeSlide ? Array.from(activeSlide.querySelectorAll('img')) : [];
     const docImgs = Array.from(document.images || []);
     const allImgs = Array.from(new Set([...slideImgs, ...docImgs]));
@@ -4548,7 +4551,7 @@ _WAIT_FOR_SLIDE_READY_JS = """async (slideIdx) => {
             try { anim.finish(); } catch (_) {}
         }
     }
-}"""
+}""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS)
 
 
 def extract_manifest_from_html(
