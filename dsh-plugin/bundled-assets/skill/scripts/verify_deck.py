@@ -69,6 +69,21 @@ def _load_runtime_utils() -> Any | None:
     return _load_sibling_module("_runtime_utils")
 
 
+_RESOLVE_SLIDE_JS = (
+    "((idx) => {"
+    "const isVis = (el) => { if (!el) return false; try { return getComputedStyle(el).display !== 'none'; } catch (_e) { return true; } };"
+    "const byData = Array.from(document.querySelectorAll('.slide[data-slide], section[data-slide]'));"
+    "const all = byData.length ? byData : Array.from(document.querySelectorAll('section.slide, .slide'));"
+    "const act = all.find((el) => (el.classList.contains('is-active') || el.classList.contains('active')) && isVis(el)) || null;"
+    "const vis = all.filter(isVis);"
+    "const n = Number(idx);"
+    "const ord = (Number.isInteger(n) && n >= 1 && n <= all.length) ? all[n - 1] : null;"
+    "const attr = document.querySelector(`.slide[data-slide=\"${idx}\"]`) || document.querySelector(`[data-slide=\"${idx}\"]`);"
+    "return (act && vis.length <= 1 ? act : null) || (ord && isVis(ord) ? ord : null) || act || ord || attr || null;"
+    "})"
+)
+
+
 def _configure_utf8_stdio() -> None:
     ru = _load_runtime_utils()
     if ru is not None:
@@ -833,10 +848,7 @@ def capture_html_slides(
                         if (document.fonts && document.fonts.ready) {
                             await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
                         }
-                        const activeSlide =
-                            document.querySelector(`.slide[data-slide="${targetIdx}"]`) ||
-                            document.querySelector(`[data-slide="${targetIdx}"]`) ||
-                            document.querySelector('.slide.is-active, .slide.active');
+                        const activeSlide = (__RESOLVE_SLIDE__)(targetIdx);
                         const slideImgs = activeSlide ? Array.from(activeSlide.querySelectorAll('img')) : [];
                         const docImgs = Array.from(document.images || []);
                         const imgs = Array.from(new Set([...slideImgs, ...docImgs]));
@@ -868,7 +880,7 @@ def capture_html_slides(
                             new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
                             new Promise(r => setTimeout(r, 500)),
                         ]);
-                    }""",
+                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
                     idx,
                 )
 
@@ -882,9 +894,7 @@ def capture_html_slides(
                             naturalHeight: img.naturalHeight
                         }));
                         const svgs = Array.from(document.querySelectorAll('svg')).length;
-                        const activeSlide =
-                            document.querySelector(`[data-slide="${idx}"]`) ||
-                            document.querySelector('.slide.is-active, .slide.active');
+                        const activeSlide = (__RESOLVE_SLIDE__)(idx);
                         const headerSelectors = [
                             'header', '.slide-header', '.deck-header', '.topbar', '.brand-lockup', '.header'
                         ];
@@ -1571,7 +1581,7 @@ def capture_html_slides(
                             headerRect,
                             pageNumRect,
                         };
-                    }""",
+                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
                     [idx, slide_count],
                 )
 
@@ -2964,14 +2974,16 @@ def extract_html_slide_text_segments(html_path: Path | None, slide_idx: int) -> 
     if not html_path or not html_path.is_file():
         return []
     txt = html_path.read_text(encoding="utf-8", errors="ignore")
-    m = re.search(
-        rf"<section[^>]*\bdata-slide=[\"\x27]{slide_idx}[\"\x27][^>]*>(.*?)</section>",
-        txt,
-        re.S | re.I,
+    secs = re.findall(r"<section\b[^>]*\bdata-slide=[\"']\d+[\"'][^>]*>(.*?)</section>", txt, re.S | re.I) or re.findall(
+        r"<section\b[^>]*\bclass=[\"'][^\"']*\bslide\b[^\"']*[\"'][^>]*>(.*?)</section>", txt, re.S | re.I
     )
-    if not m:
-        return []
-    sec = m.group(1)
+    if 1 <= slide_idx <= len(secs):
+        sec = secs[slide_idx - 1]
+    else:
+        m = re.search(rf"<section[^>]*\bdata-slide=[\"\x27]{slide_idx}[\"\x27][^>]*>(.*?)</section>", txt, re.S | re.I)
+        if not m:
+            return []
+        sec = m.group(1)
     sec = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", sec, flags=re.S | re.I)
     if "data-media-slot" in sec:
         sec = re.sub(
