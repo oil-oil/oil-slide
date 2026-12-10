@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from lxml import etree
-from PIL import Image, ImageChops, ImageDraw, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.dml import MSO_LINE_DASH_STYLE
@@ -709,6 +709,20 @@ def _find_explicit_cjk_font(tokens: list[str]) -> str | None:
     return None
 
 
+def _resolve_font_profile(font_profile: str = "auto") -> str:
+    """Resolve 'auto' or explicit profile to 'windows' | 'macos' | 'cross-platform'."""
+    prof = (font_profile or "auto").strip().lower()
+    if prof == "auto":
+        if sys.platform == "win32" or os.name == "nt":
+            return "windows"
+        if sys.platform == "darwin":
+            return "macos"
+        return "cross-platform"
+    if prof in ("windows", "macos", "cross-platform"):
+        return prof
+    return "cross-platform"
+
+
 def map_fonts(
     font_family_css: str,
     font_weight: int,
@@ -718,19 +732,7 @@ def map_fonts(
     """Map CSS fontFamily + numeric fontWeight to cross-platform (latin_typeface, ea_typeface, bold)."""
     ff = (font_family_css or "").lower()
     bold = font_weight >= 600
-
-    prof = (font_profile or "auto").strip().lower()
-    if prof == "auto":
-        if sys.platform == "win32" or os.name == "nt":
-            resolved_profile = "windows"
-        elif sys.platform == "darwin":
-            resolved_profile = "macos"
-        else:
-            resolved_profile = "cross-platform"
-    elif prof in ("windows", "macos", "cross-platform"):
-        resolved_profile = prof
-    else:
-        resolved_profile = "cross-platform"
+    resolved_profile = _resolve_font_profile(font_profile)
 
     tokens = [t.strip().strip("'\"").strip() for t in (font_family_css or "").split(",") if t.strip()]
     tokens_lower = [t.lower() for t in tokens]
@@ -803,6 +805,246 @@ def _set_run_letter_spacing_px(run: Any, ls_px: float) -> None:
     run._r.get_or_add_rPr().set("spc", str(spc))
 
 
+_FONT_FILE_CANDIDATES: dict[tuple[str, bool], tuple[str, ...]] = {
+    ("Microsoft YaHei", False): (r"C:\Windows\Fonts\msyh.ttc",),
+    ("Microsoft YaHei", True): (r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\msyh.ttc"),
+    ("SimSun", False): (r"C:\Windows\Fonts\simsun.ttc",),
+    ("SimSun", True): (r"C:\Windows\Fonts\simsun.ttc",),
+    ("Segoe UI", False): (r"C:\Windows\Fonts\segoeui.ttf",),
+    ("Segoe UI", True): (r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\segoeui.ttf"),
+    ("Arial", False): (
+        r"C:\Windows\Fonts\arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/msttcorefonts/Arial.ttf",
+    ),
+    ("Arial", True): (
+        r"C:\Windows\Fonts\arialbd.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/usr/share/fonts/truetype/msttcorefonts/Arial_Bold.ttf",
+    ),
+    ("Arial Black", False): (
+        r"C:\Windows\Fonts\ariblk.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+    ),
+    ("Arial Black", True): (
+        r"C:\Windows\Fonts\ariblk.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+    ),
+    ("Consolas", False): (r"C:\Windows\Fonts\consola.ttf",),
+    ("Consolas", True): (r"C:\Windows\Fonts\consolab.ttf", r"C:\Windows\Fonts\consola.ttf"),
+    ("Georgia", False): (
+        r"C:\Windows\Fonts\georgia.ttf",
+        "/System/Library/Fonts/Supplemental/Georgia.ttf",
+    ),
+    ("Georgia", True): (
+        r"C:\Windows\Fonts\georgiab.ttf",
+        "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
+        r"C:\Windows\Fonts\georgia.ttf",
+    ),
+}
+_PIL_FONT_CACHE: dict[tuple[str, int], Any] = {}
+_WIDE_LATIN_CHARS = frozenset("WM@%—…")
+_NARROW_LATIN_CHARS = frozenset("ilI1.,:;!|' ")
+
+
+def _is_cjk_or_fullwidth(ch: str) -> bool:
+    return (
+        "\u3000" <= ch <= "\u9fff"
+        or "\uf900" <= ch <= "\ufaff"
+        or "\uff00" <= ch <= "\uffef"
+        or ch == "\u2026"
+    )
+
+
+def _get_pil_font(typeface: str, is_bold: bool, size_px: int) -> Any | None:
+    for cand in _FONT_FILE_CANDIDATES.get((typeface, is_bold), ()):
+        if Path(cand).is_file():
+            key = (cand, size_px)
+            if key not in _PIL_FONT_CACHE:
+                try:
+                    _PIL_FONT_CACHE[key] = ImageFont.truetype(cand, size_px)
+                except Exception:
+                    return None
+            return _PIL_FONT_CACHE[key]
+    return None
+
+
+def _estimate_deterministic_line_width_px(runs: list[dict[str, Any]]) -> float:
+    """Deterministic cross-platform line-width floor requiring zero local font files.
+
+    Guarantees centered single-line boxes with `word_wrap = True` never wrap unexpectedly
+    on Linux/macOS hosts where target Windows/macOS TTF files are unavailable.
+    """
+    total_w = 0.0
+    total_chars = 0
+    avg_ls = 0.0
+    for r in runs:
+        txt = r.get("text", "")
+        if not txt:
+            continue
+        fs_px = float(r.get("fontSize", 24.0))
+        fw = int(r.get("fontWeight", 400))
+        is_heavy = fw >= 800
+        is_bold = fw >= 600
+        ls_px = float(r.get("letterSpacingPx", 0.0))
+        for ch in txt:
+            if _is_cjk_or_fullwidth(ch):
+                total_w += fs_px * (1.03 if is_bold else 1.00)
+            elif ch in _WIDE_LATIN_CHARS:
+                total_w += fs_px * (1.02 if is_heavy else (0.92 if is_bold else 0.86))
+            elif ch in _NARROW_LATIN_CHARS:
+                total_w += fs_px * (0.40 if is_heavy else 0.36)
+            elif "A" <= ch <= "Z":
+                total_w += fs_px * (0.86 if is_heavy else (0.74 if is_bold else 0.68))
+            else:
+                total_w += fs_px * (0.74 if is_heavy else (0.63 if is_bold else 0.58))
+        total_chars += len(txt)
+        avg_ls = ls_px
+    if total_chars > 1 and abs(avg_ls) > 0.05:
+        total_w += (total_chars - 1) * avg_ls
+    return total_w
+
+
+def _measure_ttf_line_width_px(runs: list[dict[str, Any]], *, font_profile: str = "auto") -> float:
+    """Measure line width via local TrueType metrics when available (returns 0.0 if any run lacks local TTF)."""
+    total_w = 0.0
+    total_chars = 0
+    avg_ls = 0.0
+    measured_any = False
+    for r in runs:
+        txt = r.get("text", "")
+        if not txt:
+            continue
+        fs_px = float(r.get("fontSize", 24.0))
+        fw = int(r.get("fontWeight", 400))
+        latin, ea, is_bold = map_fonts(r.get("fontFamily", ""), fw, font_profile=font_profile)
+        ls_px = float(r.get("letterSpacingPx", 0.0))
+        sz = max(6, int(round(fs_px)))
+
+        buf_ea: list[str] = []
+        buf_lat: list[str] = []
+
+        def _flush(chars: list[str], typeface: str, is_cjk_run: bool) -> float:
+            nonlocal measured_any
+            if not chars:
+                return 0.0
+            s = "".join(chars)
+            font_obj = _get_pil_font(typeface, is_bold, sz)
+            if font_obj is not None:
+                measured_any = True
+                return float(font_obj.getlength(s))
+            return len(s) * fs_px * (1.00 if is_cjk_run else 0.62)
+
+        for ch in txt:
+            if _is_cjk_or_fullwidth(ch):
+                if buf_lat:
+                    total_w += _flush(buf_lat, latin, False)
+                    buf_lat.clear()
+                buf_ea.append(ch)
+            else:
+                if buf_ea:
+                    total_w += _flush(buf_ea, ea, True)
+                    buf_ea.clear()
+                buf_lat.append(ch)
+        total_w += _flush(buf_ea, ea, True)
+        total_w += _flush(buf_lat, latin, False)
+        total_chars += len(txt)
+        avg_ls = ls_px
+
+    if not measured_any:
+        return 0.0
+    if total_chars > 1 and abs(avg_ls) > 0.05:
+        total_w += (total_chars - 1) * avg_ls
+    return total_w
+
+
+def _measure_safe_line_width_px(runs: list[dict[str, Any]], *, font_profile: str = "auto") -> float:
+    """Return cross-platform safe line width: deterministic floor reinforced (never shrunk) by local TTF metrics."""
+    floor_w = _estimate_deterministic_line_width_px(runs)
+    ttf_w = _measure_ttf_line_width_px(runs, font_profile=font_profile)
+    return max(floor_w, ttf_w)
+
+
+def _compute_horizontal_sibling_pads(
+    items: list[dict[str, Any]],
+    *,
+    font_profile: str = "auto",
+) -> dict[int, tuple[float, float]]:
+    """Compute non-colliding (pad_left, pad_right) bounds for horizontal sibling textboxes without mutating manifest items."""
+    text_items = [it for it in items if isinstance(it, dict) and it.get("kind") == "text" and it.get("lines")]
+    bounds: list[tuple[dict[str, Any], float, float, float, float, str, bool]] = []
+    for it in text_items:
+        lines = it["lines"]
+        raw_rot = it.get("rotationDeg")
+        is_rot = False
+        rot_deg = 0.0
+        if isinstance(raw_rot, (int, float)) and not isinstance(raw_rot, bool) and math.isfinite(float(raw_rot)):
+            rv = float(raw_rot)
+            mod_r = rv % 360.0
+            if mod_r > 0.5 and (360.0 - mod_r) > 0.5:
+                is_rot = True
+                rot_deg = rv
+        min_x = min(float(ln["x"]) for ln in lines)
+        max_x = max(float(ln["x"]) + float(ln["w"]) for ln in lines)
+        min_y = min(float(ln["y"]) for ln in lines)
+        max_y = max(float(ln["y"]) + float(ln["h"]) for ln in lines)
+        if is_rot:
+            cx = (min_x + max_x) * 0.5
+            cy = (min_y + max_y) * 0.5
+            theta = math.radians(rot_deg)
+            ct, st = math.cos(theta), math.sin(theta)
+            corners = ((min_x - cx, min_y - cy), (max_x - cx, min_y - cy), (max_x - cx, max_y - cy), (min_x - cx, max_y - cy))
+            sxs = [cx + dx * ct - dy * st for dx, dy in corners]
+            sys_ = [cy + dx * st + dy * ct for dx, dy in corners]
+            min_x, max_x, min_y, max_y = min(sxs), max(sxs), min(sys_), max(sys_)
+        algn = (it.get("align") or "left").strip().lower()
+        bounds.append((it, min_x, max_x, min_y, max_y, algn, is_rot))
+
+    pad_map: dict[int, tuple[float, float]] = {}
+    for i, (it, x0, x1, y0, y1, _, is_rot) in enumerate(bounds):
+        if is_rot:
+            continue
+        h_a = max(1.0, y1 - y0)
+        max_fs = max(
+            (float(r.get("fontSize", 24.0)) for ln in it["lines"] for r in (ln.get("runs") or [])),
+            default=24.0,
+        )
+        default_pad = max(14.0, max_fs * 0.28)
+        pad_r = default_pad
+        pad_l = default_pad
+        for j, (nb_it, nx0, nx1, ny0, ny1, nb_algn, nb_rot) in enumerate(bounds):
+            if i == j:
+                continue
+            ov_y = min(y1, ny1) - max(y0, ny0)
+            if ov_y < 0.3 * min(h_a, max(1.0, ny1 - ny0)):
+                continue
+            nb_cont = nb_it.get("container") or {}
+            nb_rect = nb_cont.get("rect") if isinstance(nb_cont, dict) else None
+            eff_nx0, eff_nx1 = nx0, nx1
+            if not nb_rot and nb_algn == "center":
+                nb_safe_w = max(
+                    (_measure_safe_line_width_px(ln.get("runs") or [], font_profile=font_profile) for ln in nb_it["lines"]),
+                    default=(nx1 - nx0),
+                )
+                nb_est_half = max((nx1 - nx0) + 28.0, nb_safe_w * 1.16 + 18.0) * 0.5
+                nb_cx = (nx0 + nx1) * 0.5
+                eff_nx0 = min(eff_nx0, nb_cx - nb_est_half)
+                eff_nx1 = max(eff_nx1, nb_cx + nb_est_half)
+                if nb_rect and nb_cont.get("singleInPill"):
+                    eff_nx0 = min(eff_nx0, float(nb_rect["x"]) + 2.0)
+                    eff_nx1 = max(eff_nx1, float(nb_rect["x"]) + float(nb_rect["w"]) - 2.0)
+            if eff_nx0 >= x1 - 2.0:
+                gap = max(1.5, eff_nx0 - x1 - 2.0)
+                if gap < pad_r:
+                    pad_r = gap
+            if x0 >= eff_nx1 - 2.0:
+                gap = max(1.5, x0 - eff_nx1 - 2.0)
+                if gap < pad_l:
+                    pad_l = gap
+        pad_map[id(it)] = (pad_l, pad_r)
+    return pad_map
+
+
 # Midline punctuation that PowerPoint maps to <a:latin> by default (causing baseline drop
 # in Latin fonts instead of vertical centering in CJK/East Asian fonts).
 _EA_MIDLINE_PUNCT_RE = re.compile(r"([\u00b7\u2014\u2022\u2026]+)")
@@ -863,6 +1105,7 @@ def add_native_textbox(
     canvas_w: float = CANVAS_W_PX,
     font_profile: str = "auto",
     wrap_mode: str = "reflow",
+    pad_limits: tuple[float, float] | None = None,
 ) -> Any:
     """Emit a native editable textbox from extracted visual lines & inline runs.
 
@@ -984,9 +1227,29 @@ def add_native_textbox(
 
     # Safe width padding so Keynote/PowerPoint/LibreOffice font metric differences
     # (especially wider 'Arial Black' advance widths for >=800 runs) NEVER cause unintended wraps.
-    pad_w = max(14.0, max_fs * 0.28)
+    default_pad = max(14.0, max_fs * 0.28)
+    pad_w = default_pad
     if has_heavy_run:
         pad_w = max(pad_w, raw_w * 0.12 + max_fs * 0.28)
+    has_sibling_clamp = pad_limits is not None
+    pad_l = float(pad_limits[0]) if pad_limits is not None else pad_w
+    pad_r = float(pad_limits[1]) if pad_limits is not None else pad_w
+    if has_heavy_run and not has_sibling_clamp:
+        pad_l = max(pad_l, pad_w)
+        pad_r = max(pad_r, pad_w)
+
+    safe_line_w = max(
+        (_measure_safe_line_width_px(ln.get("runs") or [], font_profile=font_profile) for ln in lines),
+        default=raw_w,
+    )
+    cont = tb.get("container") or {}
+    cont_rect = cont.get("rect") if isinstance(cont, dict) and isinstance(cont.get("rect"), dict) else None
+    single_in_pill = bool(cont.get("singleInPill")) if isinstance(cont, dict) else False
+    vert_centered = bool(cont.get("vertCentered")) if isinstance(cont, dict) else False
+    in_segmented_bar = bool(cont.get("inSegmentedBar")) if isinstance(cont, dict) else False
+
+    use_word_wrap = bool(has_soft_wrapped_para)
+    center_x = sum((l + r) * 0.5 for l, r in zip(line_lefts, line_rights)) / len(lines)
 
     if has_soft_wrapped_para:
         if block_w > 0.0:
@@ -1000,7 +1263,6 @@ def add_native_textbox(
             if has_heavy_run:
                 reflow_w = max(reflow_w, raw_w + pad_w)
         if pp_align == PP_ALIGN.CENTER:
-            center_x = sum((l + r) * 0.5 for l, r in zip(line_lefts, line_rights)) / len(lines)
             box_w = reflow_w
             box_x = center_x - box_w * 0.5
         elif pp_align == PP_ALIGN.RIGHT:
@@ -1009,9 +1271,8 @@ def add_native_textbox(
         else:
             box_x = min_x
             box_w = reflow_w
-    else:
+    elif is_rotated:
         if pp_align == PP_ALIGN.CENTER:
-            center_x = sum((l + r) * 0.5 for l, r in zip(line_lefts, line_rights)) / len(lines)
             box_w = raw_w + pad_w * 2.0
             box_x = center_x - box_w * 0.5
         elif pp_align == PP_ALIGN.RIGHT:
@@ -1020,8 +1281,38 @@ def add_native_textbox(
         else:
             box_x = min_x
             box_w = raw_w + pad_w
+    else:
+        if pp_align == PP_ALIGN.CENTER:
+            dom_cx = center_x
+            if single_in_pill and cont_rect:
+                cont_cx = float(cont_rect["x"]) + float(cont_rect["w"]) * 0.5
+                center_x = cont_cx if abs(dom_cx - cont_cx) <= 3.5 else dom_cx
+            # Use cross-platform safe width floor (+ local TTF upper-bound reinforcement) + wrap="square"
+            # so PowerPoint wrap="none"+algn="ctr" never drifts horizontally and Linux/macOS never mis-wrap.
+            sym_pad = min(pad_l, pad_r) if (has_sibling_clamp and not single_in_pill) else pad_w
+            if not single_in_pill and sym_pad < default_pad - 0.5:
+                safe_w = max(raw_w + sym_pad * 2.0, safe_line_w + min(sym_pad * 2.0, 6.0))
+            else:
+                safe_w = max(raw_w + sym_pad * 2.0, safe_line_w * 1.16 + 18.0)
+            if single_in_pill and cont_rect:
+                cw = float(cont_rect["w"])
+                if cw > safe_line_w + 14.0:
+                    safe_w = max(safe_w, min(cw - 2.0, safe_line_w * 1.24 + 24.0))
+            box_w = safe_w
+            box_x = center_x - box_w * 0.5
+            use_word_wrap = True
+        elif pp_align == PP_ALIGN.RIGHT:
+            box_w = max(raw_w + pad_l, safe_line_w + min(pad_l, 8.0)) if not has_sibling_clamp or pad_l >= default_pad - 0.5 else (raw_w + pad_l)
+            box_x = max_x - box_w
+        else:
+            box_x = min_x
+            eff_w = max(raw_w, safe_line_w)
+            if safe_line_w > raw_w and pad_r >= default_pad - 0.5:
+                box_w = eff_w + pad_r
+            else:
+                box_w = raw_w + pad_r
 
-    if (has_heavy_run or has_soft_wrapped_para) and not is_rotated:
+    if (has_heavy_run or has_soft_wrapped_para or use_word_wrap) and not is_rotated:
         max_canvas_w = max(1.0, float(canvas_w))
         # Only clamp padding expansion against [min(0, min_x), max(canvas_w, max_x)]
         # so intentionally off-slide text preserves its exact center-x / anchor.
@@ -1111,21 +1402,31 @@ def add_native_textbox(
         if extra_gap > 2.0:
             para_space_before_px[p_idx] = extra_gap
 
-    # Calibrate Keynote first-line vertical baseline against Chromium Range.getClientRects():
-    # - Single-line large display glyphs use Keynote default leading and sit slightly low -> lift ~4%.
-    # - Multi-line blocks with tight fixed line_spacing (step < line0_h) lose top half-leading on line 0
-    #   in Keynote and shift upward -> compensate downward proportionally to (line0_h - step0).
-    y_nudge = 0.0
-    if max_fs >= 64.0:
-        y_nudge = -max_fs * 0.04
-    if len(lines) > 1 and para_line_steps:
-        line0_h = float(lines[0]["h"])
-        step0 = para_line_steps[0]
-        if line0_h > step0:
-            y_nudge += min(max_fs * 0.22, (line0_h - step0) * 0.45)
+    resolved_profile = _resolve_font_profile(font_profile)
+    full_txt = "".join(r.get("text", "") for ln in lines for r in (ln.get("runs") or []))
+    stripped_txt = full_txt.strip()
+    has_cjk = any(_is_cjk_or_fullwidth(ch) and ch != "\u2026" for ch in stripped_txt)
+    has_descender = any(ch in "gjpqy" for ch in stripped_txt)
+
+    # Profile-scoped vertical baseline calibration:
+    # - 'windows': calibrated optical offsets on MSO_ANCHOR.MIDDLE for Segoe UI / Microsoft YaHei.
+    # - 'macos': Keynote first-line calibration strictly on MSO_ANCHOR.TOP; symmetric neutral MIDDLE.
+    # - 'cross-platform' (e.g. Linux headless / CI): strictly neutral optical_dy = 0.0.
+    optical_dy = 0.0
+    if resolved_profile == "windows":
+        if in_segmented_bar:
+            optical_dy = 0.25 if has_cjk else -1.35
+        elif "\u2026" in stripped_txt and not has_cjk:
+            optical_dy = -2.0
+        elif has_cjk:
+            optical_dy = 0.55
+        elif has_descender:
+            optical_dy = -max(1.0, max_fs * 0.068)
+        else:
+            optical_dy = -max(0.35, max_fs * 0.02)
 
     if is_rotated:
-        y_nudge = 0.0
+        v_anchor = MSO_ANCHOR.TOP
         cx0 = (min_x + max_x) * 0.5
         cy0 = (min_y + max_y) * 0.5
         box_cx_unrot = box_x + box_w * 0.5
@@ -1139,7 +1440,36 @@ def add_native_textbox(
         final_cy = cy0 + du * sin_t + dv * cos_t
         place_x = final_cx - box_w * 0.5
         place_y = final_cy - box_h * 0.5
+    elif len(lines) <= 2 and vert_centered and cont_rect and not has_soft_wrapped_para:
+        v_anchor = MSO_ANCHOR.MIDDLE
+        cont_cy = float(cont_rect["y"]) + float(cont_rect["h"]) * 0.5
+        if len(lines) == 1:
+            box_h = max(float(cont_rect["h"]), max_fs * 1.32)
+            place_y = cont_cy - box_h * 0.5 + optical_dy
+        else:
+            box_h = max(float(cont_rect["h"]), (max_y - min_y) + 6.0)
+            place_y = cont_cy - box_h * 0.5
+        place_x = box_x
+    elif len(lines) == 1:
+        v_anchor = MSO_ANCHOR.MIDDLE
+        raw_h = max_y - min_y
+        box_h = max(raw_h + max(6.0, max_fs * 0.15), max_fs * 1.22)
+        # Symmetric expansion around visual line center keeps macOS Keynote / LibreOffice neutral
+        place_y = (min_y + max_y) * 0.5 - box_h * 0.5 + optical_dy
+        place_x = box_x
     else:
+        v_anchor = MSO_ANCHOR.TOP
+        # Calibrate Keynote first-line vertical baseline against Chromium Range.getClientRects() (macos only)
+        y_nudge = 0.0
+        if max_fs >= 64.0 and resolved_profile == "macos":
+            y_nudge = -max_fs * 0.04
+        if len(lines) > 1 and para_line_steps:
+            line0_h = float(lines[0]["h"])
+            step0 = para_line_steps[0]
+            if line0_h > step0:
+                coeff = 0.45 if resolved_profile == "macos" else 0.35
+                cap = 0.22 if resolved_profile == "macos" else 0.18
+                y_nudge += min(max_fs * cap, (line0_h - step0) * coeff)
         place_x = box_x
         place_y = min_y + y_nudge
 
@@ -1155,9 +1485,9 @@ def add_native_textbox(
     tf.clear()
     tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
     is_slot_placeholder = bool(tb.get("isSlotPlaceholder"))
-    tf.word_wrap = bool(has_soft_wrapped_para or is_slot_placeholder)
+    tf.word_wrap = bool(use_word_wrap or is_slot_placeholder)
     tf.auto_size = MSO_AUTO_SIZE.NONE
-    tf.vertical_anchor = MSO_ANCHOR.TOP
+    tf.vertical_anchor = v_anchor
 
     for p_idx, p_obj in enumerate(paragraphs_data):
         p = tf.paragraphs[0] if p_idx == 0 else tf.add_paragraph()
@@ -3097,6 +3427,32 @@ def validate_slide_manifest(
                     mod_rot = rot_val % 360.0
                     if mod_rot > 0.5 and (360.0 - mod_rot) > 0.5:
                         item_rot_deg = rot_val
+                if "container" in item and item["container"] is not None:
+                    cont = item["container"]
+                    if not isinstance(cont, dict):
+                        raise ValueError(
+                            f"Slide #{idx} text item #{item_idx} has invalid 'container' (expected object)"
+                        )
+                    c_rect = cont.get("rect")
+                    if c_rect is not None:
+                        if not isinstance(c_rect, dict):
+                            raise ValueError(
+                                f"Slide #{idx} text item #{item_idx} container.rect must be an object"
+                            )
+                        for coord in ("x", "y", "w", "h"):
+                            if not _is_finite_num(c_rect.get(coord)):
+                                raise ValueError(
+                                    f"Slide #{idx} text item #{item_idx} container.rect missing finite '{coord}'"
+                                )
+                        if float(c_rect["w"]) <= 0 or float(c_rect["h"]) <= 0:
+                            raise ValueError(
+                                f"Slide #{idx} text item #{item_idx} container.rect has non-positive size"
+                            )
+                    for bool_key in ("singleInPill", "inSegmentedBar", "vertCentered"):
+                        if bool_key in cont and cont[bool_key] is not None and not isinstance(cont[bool_key], bool):
+                            raise ValueError(
+                                f"Slide #{idx} text item #{item_idx} container.{bool_key} must be boolean"
+                            )
                 lines = item.get("lines")
                 if not isinstance(lines, list) or len(lines) == 0:
                     raise ValueError(f"Slide #{idx} text item #{item_idx} must have non-empty 'lines'")
@@ -3695,7 +4051,10 @@ def _build_slide_from_extracted(
                     }
                 )
 
-    for item in extracted.get("items") or []:
+    items_list = extracted.get("items") or []
+    sibling_pads = _compute_horizontal_sibling_pads(items_list, font_profile=font_profile)
+
+    for item in items_list:
         kind = item.get("kind")
         before_n = len(slide.shapes)
         if kind == "box":
@@ -3863,6 +4222,7 @@ def _build_slide_from_extracted(
                 canvas_w=float(canvas_w),
                 font_profile=font_profile,
                 wrap_mode=wrap_mode,
+                pad_limits=sibling_pads.get(id(item)),
             )
             counts["text"] += 1
             fg_emitted += 1
