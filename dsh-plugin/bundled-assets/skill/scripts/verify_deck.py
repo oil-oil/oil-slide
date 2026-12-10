@@ -784,6 +784,7 @@ def capture_html_slides(
             context = browser.new_context(
                 viewport={"width": width, "height": height},
                 device_scale_factor=1,
+                reduced_motion="reduce",
             )
             context.set_default_timeout(20000)
             _attach_local_font_route_guard(context)
@@ -1613,6 +1614,7 @@ def capture_html_slides(
             vp_context = browser.new_context(
                 viewport={"width": vp_w, "height": vp_h},
                 device_scale_factor=1,
+                reduced_motion="reduce",
             )
             vp_context.set_default_timeout(15000)
             _attach_local_font_route_guard(vp_context)
