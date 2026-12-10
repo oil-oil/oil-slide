@@ -3637,9 +3637,9 @@ def _build_slide_from_extracted(
         "picture_bg": 1 if has_picture_bg else 0,
     }
     fg_emitted = 0
-    motion_preset = str(extracted.get("motionPreset") or "refined").strip().lower()
+    motion_preset = str(extracted.get("motionPreset") or "none").strip().lower()
     if motion_preset not in _MOTION_DEFAULTS:
-        motion_preset = "refined"
+        motion_preset = "none"
     preset_cfg = _MOTION_DEFAULTS[motion_preset]
 
     curr_morph_ids: set[str] = set()
