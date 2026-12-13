@@ -30,7 +30,7 @@ metadata:
 | 只要图片（`3:4` / `9:16` / `1:1` 默认推荐） | 步骤 1–3 → 确认 → `export_images.py` | 导出画布分辨率 `dist/images/01..NN.png` 与 `dist/images.zip` 即止 |
 | 一步到位全交付 | 步骤 1 → 6 | 交付组图、HTML、`.pptx` 与并排核验图 |
 | 仅网页演示 | 步骤 1–5（`--skip-pptx`） | 通过 HTML 核验即止，不编译 `.pptx` |
-| 仅提示词 / 单页改稿 | 输出提示词包或重绘指定页 | 交付提示词包或单页复验通过即止 |
+| 仅提示词 / 单页改稿 | 输出提示词包或修改指定页 | 交付提示词包或单页复验通过即止 |
 
 ### 门禁 1：生图前反问（先问场合）
 - 需求宽泛且缺失「**用在什么场合**（课堂汇报或答辩 / 教学课件 / 口播视频配图 / 工作汇报 / 发布或演讲）/ 受众与目的 / 页数或重点 / 视觉气质或必含图片」中 ≥2 项时，严禁先出图；提 **2–3 个短问题（硬上限 3 题**，推荐项放首位并允许自由补充）后立即停止继续执行。
@@ -53,14 +53,14 @@ metadata:
 
 - **讲具体对象先认人认物**：人物、组合、品牌、学校、城市、活动类演示，封面和重点页须用真实标识、照片或代表作；素材太小、太乱或合照时，用图生图提取单人、放大或换干净背景，严格保持相貌一致。不画真人的脸、不重画 logo；找不到真拍可用背影、剪影、现场或物件。
 
-- 单页多方向探索的落选图与历史版本保留在工作区独立目录随时复用；严禁将 AI 图称作「真拍/馆藏原图」，未核实的一手数字须标「待核/示例」。
+- 单页多方向探索的落选图与历史版本保留在工作区独立目录随时复用；严禁将 AI 图称作「真拍/馆藏原图」，未核实的数字先查证，无法确认就删去。
 
-### 门禁 4：生图工具选择、余额停手与大稿分批
-- 出图前静默运行 `node <skill>/scripts/oiloil-image.mjs pref` 读偏好，并确认宿主是否有原生生图工具。偏好为 `host` 用宿主工具；为 `oiloil` 且已登录用随附脚本（未登录或余额不足时改用宿主工具并提醒一次，不改偏好）。
+### 门禁 4：生图工具选择与大稿分批
+- 出图前运行 `node <skill>/scripts/oiloil-image.mjs pref` 读偏好，并检查宿主生图能力。`host` 用宿主工具，`oiloil` 用已登录的随附脚本（登录用 `node <skill>/scripts/oiloil-image.mjs login`）。随附脚本不可用时改用可用的宿主工具并提醒一次，不改偏好。
 
-- 偏好未设置且两种都可用时，在确认大纲或方向时顺带问一次，将「Oil Slide 生图（推荐）：尺寸与参考图专调、风格稳定、多渠道自动切换，4 积分/张，新号送 100」放首位、「宿主自带：不耗 Oil Slide 积分但风格较易走样」放次位；选定后运行 `pref set host|oiloil` 记住，仅一种可用则直接用，用户说「你定」默认宿主工具，两者皆无转「仅提示词」。
+- 未设置偏好且两者都可用时，确认大纲时顺带问一次，运行 `pref set host|oiloil` 记住选择。用户说「你定」默认宿主工具，仅一种可用则用该工具，两者皆无转「仅提示词」。
 
-- 登录命令 `node <skill>/scripts/oiloil-image.mjs login`，余额与充值在 https://slide.oiloil.org/credits ；批量生图前说明预计张数与费用。**脚本返回退出码 4（余额不足）时立即停止后续批量生图，不连续盲打剩余页**；**超过 15 页的正式稿件分批出图与分批还原（每批 6–8 页确认推进）**，避免单次盲跑耗时过长。`<python>` 指 Python 3.10+。
+- 批量生图前说明预计张数。**脚本返回退出码 4 时立即停止后续批量生图**。超过 15 页的正式稿件分批出图与还原，每批 6–8 页确认推进。`<python>` 指 Python 3.10+。
 
 ## 五条核心设计原则
 
@@ -77,7 +77,7 @@ metadata:
 
 4. **边距、中文轻字重与统一字阶**：演讲/画册型外边距守住 `5%–8%`，传阅/数据型可用 `3.5%–5%`；演讲型大标占画布高 `6.5%–12.5%`，传阅型 Action Title 约 `4%–6%`；全套统一同一字体家族，禁廉价毛笔书法体（书法/古籍展除外）。**中文排版默认优先偏轻、修长克制的字重（Light / Regular / Medium，300–500）**，靠字号反差、留白与对齐拉开层级，避免全篇堆砌厚重特粗黑体（`800–900` 仅限强海报标题）。
 
-5. **大白话上屏文案、正向 6 段 Brief 与忠实还原**：所有标题、正文与图注面向观众说大白话、一秒看懂，**严禁把内部工程黑话、实验代号或演讲者内部提示写上画面**（演讲提示写入 `notes/speaker-notes.md`，反例见 [品牌实测与构图规则](references/brand-and-canvas.md)）。用正向中文 6 段结构写提示词，每页以固定【设计基线】收口（中文用 `references/design-baseline.txt`，英文用 `references/design-baseline-en.txt`，详见 [提示词编译与生图纪律](references/prompt-compiler.md)）。阶段一 `s1..sN.png` 必须是含标题与完整版式的整页设计稿，文字清单禁写 `｜` 与标题末尾多余标点；阶段二 HTML 严禁嵌入带字参考图，忠实还原体量与文案（演讲正文 `26–36px`，传阅正文/表格 `17–24px`，图注 `13–16px`）。
+5. **大白话上屏文案、正向 6 段 Brief 与忠实还原**：所有可见区域（含正文、角注、页脚和参考区）只写观众能读懂的内容与真实出处。**严禁出现内部核验与调研痕迹**（`Verified`、`To confirm`、`Search extract`、`[VERIFIED]`、`[UNVERIFIED CANDIDATE]`）、工程黑话或实验代号。演讲提示只写入 `notes/speaker-notes.md`。用正向中文 6 段结构写提示词，每页以固定【设计基线】收口（中文用 `references/design-baseline.txt`，英文用 `references/design-baseline-en.txt`，详见 [提示词编译与生图纪律](references/prompt-compiler.md)）。阶段一 `s1..sN.png` 必须是含标题与完整版式的整页设计稿，文字清单禁写 `｜` 与标题末尾多余标点；阶段二 HTML 严禁嵌入带字参考图，忠实还原体量与文案（演讲正文 `26–36px`，传阅正文/表格 `17–24px`，图注 `13–16px`）。
 
 ## 主流程
 
@@ -118,9 +118,9 @@ metadata:
 
 1. 写 `web/theme.json`（锁定 `title`、`ratio`、`font_style`、`bg`、`bg_image`、`ink`、`accent`、`motion` 与跨页共享的 `global_css`）；
 
-2. 按页写 `web/slides/s01.html` … `web/slides/sNN.html`（4 页及以上且宿主支持并行子 Agent 时按页并行生成，每落盘一页即可跑 `deck_shell.py` 提前预览；单页改稿直接改 `web/slides/sNN.html`，不翻编译后的 `web/index.html`）；
+2. 按页写 `web/slides/s01.html` … `web/slides/sNN.html`（4 页及以上且宿主支持并行子 Agent 时按页并行生成，每落盘一页即可提前预览）。**局部文字或排版微调直接改对应页 HTML**，有分片时只改源分片。只有视觉重做才重画单页。
 
-3. 用 `deck_shell.py` 组装（默认 `motion: "none"` 静态；要动画才设 `"refined"|"cinematic"`），再用 `verify_deck.py --skip-pptx` 核验（单页改稿可加 `--slides 4` 增量复验）；需要演讲者备注时写入 `notes/speaker-notes.md`（按 `## Slide 1` / `## 第 1 页` / `## P1` 分页），仅在需要 `.pptx` 时编译并核验（`html_to_pptx.py` 会自动读取 `notes/speaker-notes.md` 或 `--notes <path>` 按页号写入原生 PPTX 备注栏，缺页留空不错位）：
+3. 用 `deck_shell.py` 组装（默认 `motion: "none"` 静态，要动画才设 `"refined"|"cinematic"`）。组装失败就停止，禁止沿用旧索引。成功后用 `verify_deck.py --skip-pptx` 核验（单页改稿可加 `--slides 4` 增量复验）；需要演讲者备注时写入 `notes/speaker-notes.md`（按 `## Slide 1` / `## 第 1 页` / `## P1` 分页），仅在需要 `.pptx` 时编译并核验（`html_to_pptx.py` 会自动读取 `notes/speaker-notes.md` 或 `--notes <path>` 按页号写入原生 PPTX 备注栏，缺页留空不错位）：
 
 ```text
 <python> scripts/deck_shell.py --slides-dir web/slides --theme web/theme.json --ratio 16:9 --out web/index.html --json
@@ -130,13 +130,11 @@ metadata:
 <python> scripts/verify_deck.py --html web/index.html --pptx dist/deck.pptx --ref-dir assets/reference --out-dir verify --json
 ```
 
-只要 `verify_deck.py` 返回 `verification_ok: false` 即**未完成**，须按报错修完复验：
+按本次核验报告决定下一步，具体修法见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)。
 
-- **背景偏色或丢失肌理（`background-mismatch`）**：用 `bg-plate.png` 或生成无字净板作 `bg_image`。
-- **出血插画悬空（`floating-bleed-cutout`）**：按报错提示用 `top:0`/`bottom:0`/`left:0`/`right:0` 将硬切边贴死画布对应边缘，或重抽完整无裁断素材。
-- **标题偏小或层级塌陷（`headline-scale`）**：按 `measure_slide_layout.py` 实测字号与匹配原稿的字重还原（中文默认优先 `300–500` 轻/常规字重，仅原稿为特粗海报标时用 `700–900`）。
-- **多出原稿没有的文字（`extra-text`）**：严格只保留设计稿与 `prompts/sN.txt` 中的文案。
-- **PPTX 丢图（`pptx-missing-image`）**：检查对应页 `<img>` 路径与尺寸，重跑 `html_to_pptx.py` 并核验 `<p:pic>` 数量一致；大标与 KPI 避免负字距粘连，图表比例与文案口径须一致（细则见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)）。
+- **硬错误**。若 `structural_ok` 或 `delivery_ok` 为假，先修复再复验，仍失败就报告阻塞。遇到 `pptx-missing-image` 时检查对应页图片路径与尺寸，再重新编译。
+- **软建议**。`soft_issues` 结合原稿判断，确需修改时集中修一轮，不为同一软建议反复重画。`verification_ok` 与退出码沿用严格口径，还原偏差也会报失败。
+- **核验范围**。说明 `skipped_checks` 中的未执行项与 `degraded_checks` 中的降级项。仅查看本次实际生成的对照图，缺图时不得声称已做视觉核验。
 
 ## 随附脚本入口
 

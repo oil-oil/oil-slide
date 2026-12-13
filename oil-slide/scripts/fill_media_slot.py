@@ -21,13 +21,14 @@ import tempfile
 import threading
 import urllib.parse
 import webbrowser
+from contextlib import contextmanager
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 HTML_TO_PPTX_SCRIPT = SCRIPT_DIR / "html_to_pptx.py"
@@ -481,7 +482,8 @@ def _format_open_tag(tag: str, attrs: list[tuple[str, str | None]], updates: dic
     return " ".join(parts) + ">"
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
+@contextmanager
+def _staged_text(path: Path, content: str) -> Iterator[Path]:
     fd, tmp_name = tempfile.mkstemp(prefix=".oil-slot-", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -489,13 +491,15 @@ def _atomic_write_text(path: Path, content: str) -> None:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
+        tmp_path.chmod(path.stat().st_mode & 0o777)
+        yield tmp_path
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    with _staged_text(path, content) as tmp_path:
         os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
 
 
 def _find_target_slot(slots: list[SlotRecord], slide: int, slot: int) -> SlotRecord:
@@ -503,6 +507,55 @@ def _find_target_slot(slots: list[SlotRecord], slide: int, slot: int) -> SlotRec
         if rec.slide == slide and rec.slot == slot:
             return rec
     raise SlotError(f"Slot not found: slide={slide}, slot={slot}", 404)
+
+
+def _write_slot_edit(
+    html_path: Path, html_text: str, slides: list[int], target: SlotRecord, replacement: str
+) -> None:
+    """Patch just the selected slot, preserving the fragment's own styles and metadata."""
+    new_html = html_text[:target.open_start] + replacement + html_text[target.close_end:]
+    slides_dir = html_path.parent / "slides"
+    if html_path.name != "index.html" or html_path.parent.name != "web" or not slides_dir.is_dir():
+        _atomic_write_text(html_path, new_html)
+        return
+
+    from deck_shell import load_slide_sources
+
+    if slides_dir.is_symlink() or any(p.is_symlink() for p in slides_dir.iterdir()):
+        raise SlotError("Cannot edit symlinked slide sources.")
+    sources = load_slide_sources(slides_dir)
+    # Assembly sorts sparse page numbers and assigns fresh 1-based data-slide values.
+    if len(sources) == len(slides):
+        source = sources[slides.index(target.slide)]
+    else:
+        source = next((item for item in sources if item[1]["slide_number"] == target.slide), None)
+    if source is None:
+        _atomic_write_text(html_path, new_html)
+        return
+
+    path, _ = source
+    original = path.read_bytes().decode("utf-8")
+    obj = json.loads(original) if path.suffix.lower() == ".json" else None
+    fragment = obj.get("html", "") if obj is not None else original
+    _, slots = parse_deck_slots(fragment)
+    # Unwrapped fragments have no data-slide. Use the per-page ordinal in both forms.
+    match = next((item for item in slots if item.slot == target.slot), None)
+    if match is None or match.attrs != target.attrs or match.tag != target.tag or match.src != target.src:
+        raise SlotError(f"Slot does not match {path.name}. Rebuild the deck before editing.", 409)
+    updated = fragment[:match.open_start] + replacement + fragment[match.close_end:]
+    if obj is not None:
+        obj["html"] = updated
+        updated = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+
+    # Prepare both the new index and a rollback before touching the source.
+    # If the second rename fails, recovery needs no further file allocation.
+    with _staged_text(html_path, new_html) as index_tmp, _staged_text(path, original) as rollback:
+        _atomic_write_text(path, updated)
+        try:
+            os.replace(index_tmp, html_path)
+        except BaseException:
+            os.replace(rollback, path)
+            raise
 
 
 def save_media_bytes(deck_dir: Path, filename: str, data: bytes) -> Path:
@@ -570,7 +623,7 @@ def fill_slot_from_bytes(
     position: str | None = None,
 ) -> dict[str, Any]:
     html_text = html_path.read_text(encoding="utf-8")
-    _slides, slots = parse_deck_slots(html_text)
+    slides, slots = parse_deck_slots(html_text)
     target = _find_target_slot(slots, slide, slot)
 
     eff_fit = normalize_fit(fit, default=target.fit or "contain")
@@ -591,8 +644,7 @@ def fill_slot_from_bytes(
     img_html = _build_img_tag(rel_src, target.label, eff_fit, eff_pos)
     replacement = f"{open_tag}\n  {img_html}\n</{target.tag}>"
 
-    new_html = html_text[: target.open_start] + replacement + html_text[target.close_end :]
-    _atomic_write_text(html_path, new_html)
+    _write_slot_edit(html_path, html_text, slides, target, replacement)
 
     return {
         "slide": slide,
@@ -645,7 +697,7 @@ def update_slot_style(
     position: str | None = None,
 ) -> dict[str, Any]:
     html_text = html_path.read_text(encoding="utf-8")
-    _slides, slots = parse_deck_slots(html_text)
+    slides, slots = parse_deck_slots(html_text)
     target = _find_target_slot(slots, slide, slot)
     if target.status != "filled" or not target.src:
         raise SlotError(f"Slot slide={slide}, slot={slot} is empty; fill an image first.", 400)
@@ -665,8 +717,7 @@ def update_slot_style(
     img_html = _build_img_tag(target.src, target.label, eff_fit, eff_pos)
     replacement = f"{open_tag}\n  {img_html}\n</{target.tag}>"
 
-    new_html = html_text[: target.open_start] + replacement + html_text[target.close_end :]
-    _atomic_write_text(html_path, new_html)
+    _write_slot_edit(html_path, html_text, slides, target, replacement)
 
     return {
         "slide": slide,
@@ -683,7 +734,7 @@ def update_slot_style(
 
 def clear_slot(html_path: Path, *, slide: int, slot: int) -> dict[str, Any]:
     html_text = html_path.read_text(encoding="utf-8")
-    _slides, slots = parse_deck_slots(html_text)
+    slides, slots = parse_deck_slots(html_text)
     target = _find_target_slot(slots, slide, slot)
 
     label = target.label or "点击或拖入产品截图"
@@ -698,8 +749,7 @@ def clear_slot(html_path: Path, *, slide: int, slot: int) -> dict[str, Any]:
     placeholder_html = f'<span class="media-slot-placeholder">{html_lib.escape(label)}</span>'
     replacement = f"{open_tag}\n  {placeholder_html}\n</{target.tag}>"
 
-    new_html = html_text[: target.open_start] + replacement + html_text[target.close_end :]
-    _atomic_write_text(html_path, new_html)
+    _write_slot_edit(html_path, html_text, slides, target, replacement)
 
     return {
         "slide": slide,

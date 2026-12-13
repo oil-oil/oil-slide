@@ -17,8 +17,10 @@ import argparse
 import html as html_lib
 from html.parser import HTMLParser
 import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -1372,11 +1374,15 @@ def assemble_deck_html(
       let idleTimer = null;
 
       const EASE_OUT_EXPO = 'cubic-bezier(0.22, 1, 0.36, 1)';
+      const EASE_CINEMATIC = 'cubic-bezier(0.16, 1, 0.3, 1)';
       const EASE_MORPH = 'cubic-bezier(0.4, 0, 0.2, 1)';
       const MOTION_PRESETS = {{
-        none: {{ fade: 0, push: 0, morph: 0, enter: 0, stagger: 0, slideScale: 1 }},
-        refined: {{ fade: 340, push: 420, morph: 840, enter: 380, stagger: 75, slideScale: 0.996 }},
-        cinematic: {{ fade: 460, push: 540, morph: 1040, enter: 480, stagger: 95, slideScale: 0.988 }},
+        none: {{ fade: 0, push: 0, morph: 0, enter: 0, stagger: 0, slideScale: 1,
+          auto: 0, autoShift: 0, autoScale: 1, autoEase: EASE_OUT_EXPO }},
+        refined: {{ fade: 340, push: 420, morph: 840, enter: 380, stagger: 75, slideScale: 0.996,
+          auto: 380, autoShift: 20, autoScale: 1, autoEase: EASE_OUT_EXPO }},
+        cinematic: {{ fade: 460, push: 540, morph: 1040, enter: 480, stagger: 95, slideScale: 0.988,
+          auto: 520, autoShift: 44, autoScale: 0.985, autoEase: EASE_CINEMATIC }},
       }};
 
       let activeAnimations = [];
@@ -1540,7 +1546,7 @@ def assemble_deck_html(
           const tag = ch.tagName.toUpperCase();
           if (tag === 'HEADER' || ch.classList.contains('slide-header')) return false;
           if (tag === 'SCRIPT' || tag === 'STYLE') return false;
-          if (ch.getAttribute('data-anim') === 'none') return false;
+          if (ch.getAttribute('data-anim') === 'none' || isClickStep(ch)) return false;
           if (isFullBleedBackdrop(ch)) return false;
           if (morphMatchedSet.has(ch)) return false;
           for (const m of morphMatchedSet) {{
@@ -1566,6 +1572,11 @@ def assemble_deck_html(
         }});
       }}
 
+      function isClickStep(el) {{
+        const trigger = el.getAttribute('data-anim-trigger') ?? el.getAttribute('data-trigger') ?? 'auto';
+        return trigger.trim().toLowerCase() === 'click';
+      }}
+
       function setupClickSteps(slideEl, revealAll) {{
         clickGroups = [];
         clickStepIndex = 0;
@@ -1573,8 +1584,8 @@ def assemble_deck_html(
           s.querySelectorAll('.is-step-hidden').forEach((n) => n.classList.remove('is-step-hidden'));
         }});
         if (!slideEl || revealAll || isMotionDisabled()) return;
-        const rawClickEls = Array.from(slideEl.querySelectorAll('[data-anim-trigger="click"]')).filter(
-          (el) => (el.getAttribute('data-anim') || 'float-up').toLowerCase() !== 'none'
+        const rawClickEls = Array.from(slideEl.querySelectorAll('[data-anim-trigger], [data-trigger]')).filter(
+          (el) => isClickStep(el) && (el.getAttribute('data-anim') || 'float-up').trim().toLowerCase() !== 'none'
         );
         if (!rawClickEls.length) return;
         const byOrder = new Map();
@@ -1623,7 +1634,7 @@ def assemble_deck_html(
           explicitAll.forEach((el, idx) => {{
             const kind = (el.getAttribute('data-anim') || '').trim().toLowerCase();
             if (!kind || kind === 'none') return;
-            if ((el.getAttribute('data-anim-trigger') || 'auto').trim().toLowerCase() === 'click') return;
+            if (isClickStep(el)) return;
             if (morphMatchedSet.has(el)) return;
             for (const m of morphMatchedSet) {{
               if (el.contains(m)) return;
@@ -1690,6 +1701,9 @@ def assemble_deck_html(
             return {{ type: 'morph', dur: customDur || cfg.morph, pairs }};
           }}
           return {{ type: 'fade', dur: customDur || cfg.fade, pairs: [] }};
+        }}
+        if (rawType === 'auto') {{
+          return {{ type: 'auto', dur: customDur || cfg.auto, pairs: [] }};
         }}
         if (rawType === 'push') {{
           return {{ type: 'push', dur: customDur || cfg.push, pairs: [] }};
@@ -1872,10 +1886,14 @@ def assemble_deck_html(
           );
           const entEnd = runSlideEntrances(toSlide, morphMatchedSet, Math.round(plan.dur * 0.25));
           totalMs = Math.max(plan.dur, entEnd);
-        }} else if (plan.type === 'fade') {{
+        }} else if (plan.type === 'auto' || plan.type === 'fade') {{
+          const auto = plan.type === 'auto';
+          const scale = auto ? cfg.autoScale : cfg.slideScale;
+          const start = auto ? `translate3d(${{direction * cfg.autoShift}}px, 0, 0)` : '';
+          const end = auto ? 'translate3d(0, 0, 0)' : '';
           trackAnim(
             fromSlide.animate([{{ opacity: 1 }}, {{ opacity: 0 }}], {{
-              duration: Math.round(plan.dur * 0.85),
+              duration: Math.round(plan.dur * (auto ? 0.82 : 0.85)),
               easing: 'ease-out',
               fill: 'both',
             }})
@@ -1883,10 +1901,10 @@ def assemble_deck_html(
           trackAnim(
             toSlide.animate(
               [
-                {{ opacity: 0, transform: `scale(${{cfg.slideScale}})` }},
-                {{ opacity: 1, transform: 'scale(1)' }},
+                {{ opacity: 0, transform: scale < 1 ? `${{start}} scale(${{scale}})`.trim() : start }},
+                {{ opacity: 1, transform: scale < 1 ? `${{end}} scale(1)`.trim() : end }},
               ],
-              {{ duration: plan.dur, easing: EASE_OUT_EXPO, fill: 'both' }}
+              {{ duration: plan.dur, easing: auto ? cfg.autoEase : EASE_OUT_EXPO, fill: 'both' }}
             )
           );
           const entEnd = runSlideEntrances(toSlide, morphMatchedSet, Math.round(plan.dur * 0.22));
@@ -2113,6 +2131,35 @@ def assemble_deck_html(
 """
 
 
+def _publish_deck(path: Path, markup: str, slide_count: int) -> int:
+    """Validate the generated shell and publish only a complete, flushed candidate."""
+    if not (
+        markup.startswith("<!DOCTYPE html>")
+        and '<div class="deck-stage" id="deck-stage">' in markup
+        and markup.count('<section class="slide') >= slide_count > 0
+        and markup.count("</section>") >= slide_count
+        and markup.rstrip().endswith("</body>\n</html>")
+    ):
+        raise ValueError("Incomplete HTML deck, refusing to replace the current file.")
+    data = markup.encode("utf-8")
+    out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".deck-", suffix=".tmp", delete=False)
+    candidate = Path(out.name)
+    try:
+        with out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        if candidate.stat().st_size != len(data):
+            raise OSError("Incomplete deck write")
+        if path.exists():
+            candidate.chmod(path.stat().st_mode & 0o777)
+        os.replace(candidate, path)
+    except BaseException:
+        candidate.unlink(missing_ok=True)
+        raise
+    return len(data)
+
+
 def compose_deck_file(
     slides: list[dict[str, Any]],
     out_path: Path,
@@ -2134,20 +2181,21 @@ def compose_deck_file(
     )
     out_abs = out_path.resolve()
     out_abs.parent.mkdir(parents=True, exist_ok=True)
-    out_abs.write_text(html_text, encoding="utf-8")
-    return {
+    summary = {
         "ok": True,
         "out": str(out_abs),
         "slide_count": len(slides),
         "lang": resolved_lang,
         "canvas": {"width": canvas_w, "height": canvas_h, "ratio": ratio_str},
-        "bytes": out_abs.stat().st_size,
         "lines": len(html_text.splitlines()),
         "warnings": lint_deck_html(html_text),
     }
+    summary["bytes"] = _publish_deck(out_abs, html_text, len(slides))
+    return summary
 
 
-def _load_slides_from_dir(slides_dir: Path) -> list[dict[str, Any]]:
+def load_slide_sources(slides_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """Resolve aliases once and keep source paths in the same order as rendered slides."""
     candidates = [
         p
         for p in sorted(slides_dir.iterdir(), key=lambda x: x.name.lower())
@@ -2156,7 +2204,7 @@ def _load_slides_from_dir(slides_dir: Path) -> list[dict[str, Any]]:
         and p.name.lower() != "index.html"
         and p.suffix.lower() in (".html", ".htm", ".json")
     ]
-    by_number: dict[int, tuple[float, int, dict[str, Any]]] = {}
+    by_number: dict[int, tuple[float, int, Path, dict[str, Any]]] = {}
     for idx, f in enumerate(candidates, start=1):
         m = re.search(r"(\d+)", f.stem)
         default_num = int(m.group(1)) if m else idx
@@ -2176,8 +2224,12 @@ def _load_slides_from_dir(slides_dir: Path) -> list[dict[str, Any]]:
         pref = 1 if f.suffix.lower() in (".html", ".htm") else 0
         prev = by_number.get(s_num)
         if prev is None or (mtime, pref) >= (prev[0], prev[1]):
-            by_number[s_num] = (mtime, pref, obj)
-    return [by_number[k][2] for k in sorted(by_number.keys())]
+            by_number[s_num] = (mtime, pref, f, obj)
+    return [by_number[k][2:] for k in sorted(by_number)]
+
+
+def _load_slides_from_dir(slides_dir: Path) -> list[dict[str, Any]]:
+    return [slide for _, slide in load_slide_sources(slides_dir)]
 
 
 def assemble_from_slides_dir(

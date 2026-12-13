@@ -136,9 +136,9 @@
    - **图表几何与文案口径一致**：柱长、时间轴跨度、热力色阶与网格列宽必须由所标数值按统一比例算出；标题断言、指标口径、分母和单位须与同页图表/表格一致，避免同页混用矛盾来源措辞（如标题写「权威实测」而页脚注「示例数据」）；若页内放置二维码等可扫描交互图形，须生成真实可解码图形而非装饰网格。
    - **原创与事实卫生**：生图提示词中的画风描述仅使用通用艺术流派、材质、光影与构图语汇（不点名在世艺术家、商业出版物或无关第三方品牌作风格锚点；这不影响门禁 2 与门禁 3 要求纳入的演示主体自身官方 Logo、吉祥物与真实素材）；绝不虚构未经核实的第三方背书、奖项或实测指标。
 5. **克制动效与一镜到底双端协议（HTML + 原生 PPTX 同源）**：
-   - `theme.motion` 默认 `"none"`（纯静态，不加任何入场与转场）；用户明确要动画时才设 `"refined"`（克制）或 `"cinematic"`（发布会节奏）；单页片段可选 `transition`（`"auto"|"none"|"fade"|"push"|"morph"`）与 `transition_dur`（ms）。
+   - `theme.motion` 默认 `"none"`（纯静态，不加任何入场与转场）；用户明确要动画时才设 `"refined"`（克制）或 `"cinematic"`（发布会节奏）；单页片段可选 `transition`（`"auto"|"none"|"fade"|"push"|"morph"`）与 `transition_dur`（ms）。独立 HTML 的 `auto` 优先使用配对的 Morph，否则按翻页方向轻移淡入。
    - **一镜到底（Morph）**：整套 10–15 页只在 **1–3 处核心转折**使用；在前后相邻两页的 **1–3 个锚点元素**（主视觉图、大号 KPI、核心卡片/短标题）上标记相同 `data-morph-id="hero-card"`，HTML 端执行零克隆 3 层 FLIP 平滑插值，PPTX 端自动生成 `!!hero-card` 命名配对与 `<p159:morph option="byObject"/>`（附 `<mc:Fallback><p:fade/></mc:Fallback>`）。**严禁**对长段正文段落加 `data-morph-id`。
-   - **页内入场（`data-anim`）**：每页最多分 2–3 个语义层标记 `data-anim="fade|float-up|float-left|scale-in|wipe"` 与 `data-anim-order="1|2|3"`（默认随页自动错峰完播，对应 PPTX `withEffect`；仅在需要点击分步揭晓时加 `data-anim-trigger="click"`）。`body.capture-mode`（`?slide=N`）自动禁用一切动效并直达终态，保证核验截图与 PPTX 提取零污染。
+   - **页内入场（`data-anim`）**：每页最多分 2–3 个语义层标记 `data-anim="fade|float-up|float-left|scale-in|wipe"` 与 `data-anim-order="1|2|3"`（默认随页自动错峰完播，对应 PPTX `withEffect`；仅在需要点击分步揭晓时加 `data-anim-trigger="click"`，独立 HTML 也兼容旧稿的 `data-trigger`）。`body.capture-mode`（`?slide=N`）自动禁用一切动效并直达终态，保证核验截图与 PPTX 提取零污染。
 
 ## 四、快速 HTML 核验 → 按需通用原生 PPTX（`html_to_pptx.py` + `verify_deck.py`）
 
@@ -154,14 +154,16 @@
 <python> scripts/verify_deck.py --html web/index.html --ref-dir assets/reference --out-dir verify --skip-pptx --slides 4 --json
 ```
 
-**只要 `verification_ok` 为 `false`（含 `fidelity_issues` 阻断项），还原任务即未完成，严禁直接结束交付**。碰到以下阻断项时按对应方式一次修好并重跑 `--skip-pptx`：
-- **背景不一致（`background-mismatch`）**：设计稿底色偏离（ΔE > 12）或原稿带纸纹/肌理而 HTML 退化为平涂时，必须复用 `bg-plate.png` 或为该页生成去字净板写入 `bg_image`。
+按[主流程](../SKILL.md)区分硬错误与软建议。`fidelity_issues` 属于还原建议，先对照原稿判断偏差。
+- **背景不一致（`background-mismatch`）**：设计稿底色偏离（ΔE > 12）或原稿带纸纹/肌理而 HTML 退化为平涂时，可复用 `bg-plate.png` 或为该页生成去字净板写入 `bg_image`。
 - **标题缩水或层级塌陷（`headline-scale`）**：HTML 标题高度低于设计稿的 80% 或标题框内墨量密度低于设计稿的 55% 时，按 `measure_slide_layout.py` 量出的 `headline_est_font_px`（`headline_px`）与匹配原稿的字重（中文默认 `300–500` 轻/常规字重，原稿特粗海报标再给 `700–900`）拉足标题体量。
 - **多出原稿没有的文字（`extra-text`）**：HTML 可见字数超出 `prompts/sN.txt` 逐字清单 30% 以上时，只保留设计稿上已有的文字，删掉自行添加的段落、解说或页脚。
+
+下列结构问题须修复并复验。
 - **高开销 SVG 滤镜（`expensive-svg-filter`）**：移除内联或 `data:image/svg+xml` 中的 `feTurbulence` / `feDisplacementMap` / `feConvolveMatrix`，改用轻量 CSS 渐变或 `assets/plates/` 净板。
 - **裁切残字（`residual-crop-text`）**：`assets/crops/` 或 `assets/cutouts/` 上下边缘残留切碎文字带时，收紧 `--bbox` 重裁或走路径 2 重抽干净透明素材。
 
-亲自用看图能力检查 `verify/compare-ref-vs-html.png`，确认标题文案、字重、超级数字比例与版式拓扑完全忠实参考图；若有偏差集中一次修改后重跑 `--skip-pptx`。若交付模式为「仅网页演示」，通过此处即可交付结束。
+本次生成 `verify/compare-ref-vs-html.png` 后亲自看图检查，确认标题文案、字重、超级数字比例与版式拓扑完全忠实参考图；若有偏差集中一次修改后重跑 `--skip-pptx`。若交付模式为「仅网页演示」，通过此处即可交付结束。
 
 ### 2. 按需编译 100% 原生 `.pptx` 与单次终审
 
@@ -178,7 +180,7 @@
 - Markdown 按标题行精确绑定 1-based 页号（支持 `## Slide 1`、`## Slide 01: 开场`、`## 第 1 页`、`## P1`、`## Page 1`、`## S1`），JSON 支持 `{"1": "..."}`、`{"notes": {...}}` 或 `{"slides": [{"slide": 1, "notes": "..."}]}`。
 - 每页备注写入原生 `slide.notes_slide.notes_text_frame.text`，并自动在 `ppt/presentation.xml` 合法 OOXML 节点顺序（`<p:sldMasterIdLst>` 之后、`<p:sldIdLst>` 之前）补齐 `<p:notesMasterIdLst><p:notesMasterId r:id="..."/></p:notesMasterIdLst>` 以确保 Apple Keynote 与 PowerPoint 均可完整读取演讲者备注；缺页或空白页不顺延错位且不创建多余 `notes_slide`，无备注时完全保持原输出结构；`--from-manifest` 路径同样支持 `notes/speaker-notes.md`、`--notes` 与清单内 `speaker_notes` / 单页 `notes` 字段。
 
-`verify_deck.py` 同时校验 HTML 可见 `<img>` 与 PPTX `<p:pic>` 数量一致（缺失图片以 `pptx-missing-image` 直接阻断），并对 `Arial Black` 字宽漂移风险、非常规字体回退及 `> 15 MB` 过大 `.pptx` 输出预警。用看图能力核对 `verify/compare-html-vs-pptx.png`，确认无意外折行、无字距粘连、无阴影色边、无图形错位。
+`verify_deck.py` 同时校验 HTML 可见 `<img>` 与 PPTX `<p:pic>` 数量一致（缺失图片以 `pptx-missing-image` 直接阻断），并对 `Arial Black` 字宽漂移风险、非常规字体回退及 `> 15 MB` 过大 `.pptx` 输出预警。本次成功渲染后核对 `verify/compare-html-vs-pptx.png`，确认无意外折行、无字距粘连、无阴影色边、无图形错位。
 
 ### 3. 无浏览器 / 无 Chromium 环境回退（`--from-manifest`）
 
