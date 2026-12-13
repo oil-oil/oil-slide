@@ -133,6 +133,23 @@ class TestDeckPublication(unittest.TestCase):
         self.assertEqual(self.index.read_bytes(), self.before)
         self.assertEqual(self.source.read_bytes(), edited)
 
+    def test_removed_page_requires_rebuild(self):
+        self.first.unlink()
+        with self.assertRaises(media.SlotError) as error:
+            self.fill()
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(self.index.read_bytes(), self.before)
+        self.assertEqual(self.source.read_bytes(), self.original)
+
+    def test_new_slot_content_requires_rebuild(self):
+        edited = self.original.replace(b"After", b"New placeholder")
+        self.source.write_bytes(edited)
+        with self.assertRaises(media.SlotError) as error:
+            self.fill()
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(self.index.read_bytes(), self.before)
+        self.assertEqual(self.source.read_bytes(), edited)
+
     def test_slot_rolls_back_when_index_replace_fails(self):
         replace = os.replace
 

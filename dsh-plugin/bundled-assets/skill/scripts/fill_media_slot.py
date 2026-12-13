@@ -525,22 +525,17 @@ def _write_slot_edit(
         raise SlotError("Cannot edit symlinked slide sources.")
     sources = load_slide_sources(slides_dir)
     # Assembly sorts sparse page numbers and assigns fresh 1-based data-slide values.
-    if len(sources) == len(slides):
-        source = sources[slides.index(target.slide)]
-    else:
-        source = next((item for item in sources if item[1]["slide_number"] == target.slide), None)
-    if source is None:
-        _atomic_write_text(html_path, new_html)
-        return
-
-    path, _ = source
+    if len(sources) != len(slides) or target.slide not in slides:
+        raise SlotError("Slide sources changed. Rebuild the deck before editing.", 409)
+    path, _ = sources[slides.index(target.slide)]
     original = path.read_bytes().decode("utf-8")
     obj = json.loads(original) if path.suffix.lower() == ".json" else None
     fragment = obj.get("html", "") if obj is not None else original
     _, slots = parse_deck_slots(fragment)
     # Unwrapped fragments have no data-slide. Use the per-page ordinal in both forms.
     match = next((item for item in slots if item.slot == target.slot), None)
-    if match is None or match.attrs != target.attrs or match.tag != target.tag or match.src != target.src:
+    indexed_slot = html_text[target.open_start:target.close_end]
+    if match is None or fragment[match.open_start:match.close_end].replace("\r\n", "\n").replace("\r", "\n") != indexed_slot:
         raise SlotError(f"Slot does not match {path.name}. Rebuild the deck before editing.", 409)
     updated = fragment[:match.open_start] + replacement + fragment[match.close_end:]
     if obj is not None:
