@@ -3226,6 +3226,56 @@ def _infer_slide_count(spec_path: Path | None, html_path: Path | None, pptx_path
     return 4
 
 
+def _verification_facts(report: dict[str, Any], *, no_render: bool) -> dict[str, Any]:
+    """Separate hard failures, advice and coverage without changing the strict CLI result."""
+    html = report.get("html")
+    audit = report.get("pptx_audit")
+    render = report.get("pptx_render")
+    # html.ok also includes fidelity failures. issues contains only structural
+    # problems, including those carried over from untouched pages.
+    html_ok = not html["issues"] if html is not None else None
+    audit_ok = audit["ok"] if audit is not None else None
+    checks = [value for value in (html_ok, audit_ok) if value is not None]
+    structural_ok = bool(checks) and all(checks)
+    soft_issues = list(report["fidelity_issues"])
+    for result in (html, audit):
+        if result:
+            soft_issues.extend(result.get("warnings", []))
+
+    skipped = []
+    degraded = []
+    if html is not None:
+        missing = [s["slide"] for s in html["slides"] if "background" not in s.get("fidelity", {})]
+        if missing:
+            skipped.append({"check": "reference_comparison", "reason": "missing_reference", "slides": missing})
+    if report["skip_pptx"]:
+        skipped.append({"check": "pptx_audit", "reason": "--skip-pptx"})
+        skipped.append({"check": "pptx_render", "reason": "--skip-pptx"})
+    elif audit is not None and render is None:
+        skipped.append({"check": "pptx_render", "reason": "--no-render" if no_render else "missing_pptx"})
+
+    render_gate = True
+    if render is not None:
+        if not render["ok"]:
+            # No renderer is a documented fallback. A renderer that actually
+            # failed to convert a file cannot establish a deliverable result.
+            render_gate = render.get("renderer") == "none"
+            degraded.append({"check": "pptx_render", "reason": "unavailable" if render_gate else "failed"})
+        elif len(render["images"]) != report["slide_count"]:
+            render_gate = False
+            degraded.append({"check": "pptx_render", "reason": "page_count_mismatch"})
+
+    return {
+        "html_ok": html_ok,
+        "pptx_audit_ok": audit_ok,
+        "structural_ok": structural_ok,
+        "delivery_ok": structural_ok and render_gate,
+        "soft_issues": soft_issues,
+        "skipped_checks": skipped,
+        "degraded_checks": degraded,
+    }
+
+
 def main() -> int:
     _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
@@ -3488,6 +3538,7 @@ def main() -> int:
     report["fidelity_ok"] = len(fidelity_issues) == 0
     report["verification_ok"] = all_ok
     report["ok"] = all_ok
+    report.update(_verification_facts(report, no_render=args.no_render))
     report_path = out_dir / "audit-report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
