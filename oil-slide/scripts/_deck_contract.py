@@ -5,6 +5,7 @@ import html
 from html.parser import HTMLParser
 import math
 import re
+import sys
 from string import Formatter
 from typing import Any
 
@@ -35,35 +36,135 @@ def _page_text(fmt: str, n: int, total: int) -> str:
     return fmt.format(n=n, N=total)
 
 
+# Read identifier escapes before comparing names. Punctuation inside escaped
+# identifiers, comments, strings and URLs is not selector syntax.
+_CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\r\f])?|([^\n\r\f]))")
+_CSS_TOKEN = re.compile(
+    r"""/\*.*?(?:\*/|$)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\((?:\\.|[^)\\])*\)"""
+    + rf"|(?P<name>(?:[-\w\u0080-\U0010ffff]|{_CSS_ESCAPE.pattern})+)|(?P<symbol>\S)",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _unescape_css(match: re.Match) -> str:
+    if not match[1]:
+        return match[2]
+    code = int(match[1], 16)
+    return chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else "\ufffd"
+
+
 def _check_css(css: str) -> None:
-    # Ignore comments and quoted values (e.g. content: "[data-slide]").
-    tokens = re.sub(r"""/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""", "", css, flags=re.S)
-    if re.search(r"\.oil-[^{};]*\{", tokens):
-        raise ValueError("Contract 2 reserves oil- class selectors for shell elements")
-    if re.search(r"\[\s*data-slide(?=\s|[~|^$*=\]])", tokens, re.I):
-        raise ValueError("Contract 2 reserves [data-slide] selectors for the shell; use local CSS selectors")
+    # Preserve the difference between a selector delimiter and a name that
+    # merely decodes to that character. Attribute names may be namespace-qualified.
+    tokens = []
+    for token in _CSS_TOKEN.finditer(css):
+        if token["name"]:
+            tokens.append(("name", _CSS_ESCAPE.sub(_unescape_css, token["name"])))
+        elif token["symbol"]:
+            tokens.append((token["symbol"], ""))
+    for i, (kind, value) in enumerate(tokens):
+        if kind != "name" or not i:
+            continue
+        if tokens[i - 1][0] == "." and value.startswith("oil-"):
+            raise ValueError("Contract 2 reserves oil- class selectors for shell elements")
+        if value.lower() == "data-slide":
+            j = i - 1
+            if tokens[j][0] == "|":
+                j -= 1
+                if j >= 0 and tokens[j][0] in ("name", "*"):
+                    j -= 1
+            if j >= 0 and tokens[j][0] == "[":
+                raise ValueError("Contract 2 reserves [data-slide] selectors for the shell; use local CSS selectors")
 
 
-class _Fragment(HTMLParser):
-    """Splice only bound page contents. Preserve all other source bytes."""
-
-    def __init__(self, markup: str, n: int, total: int):
+class _LocatedParser(HTMLParser):
+    def __init__(self, markup: str):
         super().__init__(convert_charrefs=False)
-        self.n, self.total = n, total
+        self.markup = markup
         self.lines = [0] + [m.end() for m in re.finditer("\n", markup)]
-        self.edits: list[tuple[int, int, str]] = []
-        self.binding: tuple[str, int, str] | None = None
-        self.depth = 0
-        self.in_style = False
 
     def _offset(self) -> int:
         line, column = self.getpos()
         return self.lines[line - 1] + column
 
-    def handle_starttag(self, tag, attrs):
-        attr = dict(attrs)
+    @staticmethod
+    def reserved_class(attrs) -> bool:
         classes = (value or "" for key, value in attrs if key == "class")
-        if any(token.startswith("oil-") for value in classes for token in value.split()):
+        return any(token.startswith("oil-") for value in classes for token in value.split())
+
+
+class _SourceParser(_LocatedParser):
+    """Locate actual style elements and a single outer section before unwrapping."""
+
+    def __init__(self, markup: str):
+        super().__init__(markup)
+        self.reserved = False
+        self.style_start = None
+        self.styles = []
+        self.sections = []
+        self.depth = 0
+        self.feed(markup)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        self.reserved |= self.reserved_class(attrs)
+        start = self._offset()
+        end = start + len(self.get_starttag_text())
+        if tag == "style":
+            self.style_start = start, end
+        elif tag == "section":
+            if self.depth == 0:
+                self.section_start = start, end, {k: v or "" for k, v in reversed(attrs)}
+            self.depth += 1
+
+    def handle_endtag(self, tag):
+        start = self._offset()
+        end = self.markup.find(">", start) + 1
+        if tag == "style" and self.style_start:
+            opening, content = self.style_start
+            self.styles.append((opening, end, self.markup[content:start].strip()))
+            self.style_start = None
+        elif tag == "section" and self.depth:
+            self.depth -= 1
+            if not self.depth:
+                self.sections.append((*self.section_start, start, end))
+
+    def without_styles(self, start: int, end: int) -> str:
+        parts = []
+        for left, right, _ in self.styles:
+            if start <= left and right <= end:
+                parts.append(self.markup[start:left])
+                start = right
+        parts.append(self.markup[start:end])
+        return "".join(parts).strip()
+
+
+def split_fragment_source(markup: str) -> tuple[str, list[str], dict[str, str], bool]:
+    parser = _SourceParser(markup)
+    css = [text for _, _, text in parser.styles if text]
+    length = len(markup)
+    if len(parser.sections) == 1:
+        start, inner, attrs, closing, end = parser.sections[0]
+        is_slide = "slide" in attrs.get("class", "").split() or "data-slide" in attrs or "data-bg" in attrs
+        if is_slide and not parser.without_styles(0, start) and not parser.without_styles(end, length):
+            return parser.without_styles(inner, closing), css, attrs, parser.reserved
+    return parser.without_styles(0, length), css, {}, parser.reserved
+
+
+class _Fragment(_LocatedParser):
+    """Splice only bound page contents. Preserve all other source bytes."""
+
+    def __init__(self, markup: str, n: int, total: int):
+        super().__init__(markup)
+        self.n, self.total = n, total
+        self.edits: list[tuple[int, int, str]] = []
+        self.binding: tuple[str, int, str] | None = None
+        self.depth = 0
+        self.in_style = False
+
+    def handle_starttag(self, tag, attrs):
+        attr = dict(reversed(attrs))
+        if self.reserved_class(attrs):
             raise ValueError("Contract 2 reserves oil- class names for shell elements")
         if tag == "style":
             self.in_style = True
@@ -109,9 +210,16 @@ def project_fragment(markup: str, css: str, n: int, total: int) -> str:
 
 
 def _number(value: Any, field: str, *, positive: bool = False) -> float:
-    if type(value) not in (float, int) or not math.isfinite(value) or (positive and value <= 0):
-        raise ValueError(f"Invalid theme.chrome.{field} value: {value!r}")
-    return float(value)
+    error = f"Invalid theme.chrome.{field} number"
+    if type(value) not in (float, int):
+        raise ValueError(error)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(error) from exc
+    if not math.isfinite(number) or (positive and number <= 0) or 0 < abs(number) < sys.float_info.min:
+        raise ValueError(error)
+    return number
 
 
 def _logo_geometry(cfg: dict, x: float, y: float) -> str:
@@ -124,9 +232,11 @@ def _logo_geometry(cfg: dict, x: float, y: float) -> str:
         ax, ay, aw, ah, sw, sh = (_number(v, "logo bounds") for v in [*bounds, *source])
         if min(ax, ay) < 0 or min(aw, ah) <= 0 or ax + aw > sw or ay + ah > sh:
             raise ValueError("theme.chrome.logo.alpha_bounds must fit within source_px")
-        scale = h / ah
-        x, y, h = x - ax * scale, y - ay * scale, sh * scale
-        width = f"{sw * scale:.12g}px"
+        scale = _number(h / ah, "logo.scale", positive=True)
+        x, y = x - ax * scale, y - ay * scale
+        h = _number(sh * scale, "logo.height", positive=True)
+        width = f"{_number(sw * scale, 'logo.width', positive=True):.12g}px"
+    x, y = _number(x, "logo.left"), _number(y, "logo.top")
     return f"left:{x:.12g}px;top:{y:.12g}px;width:{width};height:{h:.12g}px;"
 
 

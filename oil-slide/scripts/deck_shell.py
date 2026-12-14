@@ -27,7 +27,7 @@ from typing import Any
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
-from _deck_contract import CANVAS_RESET, project_fragment, render_chrome
+from _deck_contract import CANVAS_RESET, project_fragment, render_chrome, split_fragment_source
 from reference_images import find_baked_reference_embeds
 
 CANVAS_PRESETS: dict[str, tuple[int, int, str]] = {
@@ -634,12 +634,6 @@ def scope_slide_css(css_text: str, slide_pos: int) -> str:
 
 
 _SLIDE_META_COMMENT_RE = re.compile(r"^\s*<!--\s*slide\s*:\s*(\{.*?\})\s*-->", re.IGNORECASE | re.DOTALL)
-_STYLE_TAG_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.IGNORECASE | re.DOTALL)
-_OUTER_SECTION_RE = re.compile(
-    r"^\s*<section\b([^>]*)>(.*)</section>\s*$",
-    re.IGNORECASE | re.DOTALL,
-)
-_HTML_ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
 
 
 def parse_slide_fragment_html(text: str, default_slide_number: int = 1) -> dict[str, Any]:
@@ -662,43 +656,17 @@ def parse_slide_fragment_html(text: str, default_slide_number: int = 1) -> dict[
             raise ValueError(f"Invalid <!-- slide: {{...}} --> JSON metadata: {exc}") from exc
         working = working[m_meta.end() :]
 
-    css_parts: list[str] = []
-
-    def _collect_style(match: re.Match[str]) -> str:
-        block = (match.group(1) or "").strip()
-        if block:
-            css_parts.append(block)
-        return ""
-
-    working = _STYLE_TAG_RE.sub(_collect_style, working).strip()
-
-    m_sec = _OUTER_SECTION_RE.match(working)
-    if m_sec:
-        attrs_raw = m_sec.group(1) or ""
-        attrs: dict[str, str] = {}
-        for k, v1, v2 in _HTML_ATTR_RE.findall(attrs_raw):
-            attrs[k.lower()] = v1 if v1 != "" else v2
-        cls = attrs.get("class", "")
-        if "slide" in cls.split() or "data-slide" in attrs or "data-bg" in attrs:
-            if "slide_number" not in meta and attrs.get("data-slide", "").isdigit():
-                meta["slide_number"] = int(attrs["data-slide"])
-            if "bg" not in meta and attrs.get("data-bg"):
-                meta["bg"] = attrs["data-bg"]
-            if "bg_image" not in meta and "data-bg-image" in attrs:
-                meta["bg_image"] = attrs["data-bg-image"]
-            if "polarity" not in meta and attrs.get("data-polarity"):
-                meta["polarity"] = attrs["data-polarity"]
-            if "tier" not in meta and attrs.get("data-tier"):
-                meta["tier"] = attrs["data-tier"]
-            if "transition" not in meta and attrs.get("data-transition"):
-                meta["transition"] = attrs["data-transition"]
-            if "transition_dur" not in meta and attrs.get("data-transition-dur"):
-                meta["transition_dur"] = attrs["data-transition-dur"]
-            # Preserve reserved names on an unwrapped section until the
-            # assembler knows the contract. Legacy wrappers remain accepted.
-            if any(c.startswith("oil-") for c in html_lib.unescape(cls).split()):
-                meta["_reserved_wrapper_class"] = True
-            working = (m_sec.group(2) or "").strip()
+    working, css_parts, attrs, reserved = split_fragment_source(working)
+    # The contract is not known until assembly. Preserve evidence even when
+    # a reserved class was on a removed section or style element.
+    if reserved:
+        meta["_reserved_class"] = True
+    if "slide_number" not in meta and attrs.get("data-slide", "").isdigit():
+        meta["slide_number"] = int(attrs["data-slide"])
+    for key in ("bg", "bg_image", "polarity", "tier", "transition", "transition_dur"):
+        name = "data-" + key.replace("_", "-")
+        if key not in meta and name in attrs and (attrs[name] or key == "bg_image"):
+            meta[key] = attrs[name]
 
     slide_num = int(meta.get("slide_number") or default_slide_number)
     result: dict[str, Any] = {**meta, "slide_number": slide_num}
@@ -996,6 +964,7 @@ def assemble_deck_html(
     main_child = "body > main > " if contract_v2 else ""
     stage_child = ":where(#deck-stage) > " if contract_v2 else ""
     canvas_defaults = CANVAS_RESET if contract_v2 else _legacy_header_css(header_cfg)
+    contract_attr = ' data-contract="2"' if contract_v2 else ''
     player_attr = '' if include_player else ' data-player="none"'
     stage_fit = "" if include_player else (
         f" scale(min(100vw / {canvas_w}px, 100vh / {canvas_h}px))"
@@ -1030,7 +999,7 @@ def assemble_deck_html(
         slide_html = (slide.get("html") or "").strip()
 
         if contract_v2:
-            if slide.get("_reserved_wrapper_class"):
+            if slide.get("_reserved_class"):
                 raise ValueError("Contract 2 reserves oil- class names for shell elements")
             slide_html = project_fragment(slide_html, slide_css, pos, total_slides)
             slide_html += render_chrome(theme_cfg.get("chrome", {}), slide, pos, total_slides, canvas_w)
@@ -1377,7 +1346,7 @@ def assemble_deck_html(
     }}
 {global_css_section}{slides_css_section}  </style>
 </head>
-<body data-polarity="{default_polarity}" data-bg="{escaped_bg}" data-motion="{motion_preset}" data-ratio="{ratio_str}" data-canvas="{canvas_w}x{canvas_h}"{player_attr}>
+<body data-polarity="{default_polarity}" data-bg="{escaped_bg}" data-motion="{motion_preset}" data-ratio="{ratio_str}" data-canvas="{canvas_w}x{canvas_h}"{contract_attr}{player_attr}>
   <main class="deck-viewport">
     <div class="deck-stage" id="deck-stage">
 {sections_html}

@@ -4528,15 +4528,12 @@ def _attach_external_font_guard(context: Any) -> None:
         pass
 
 
-_WAIT_FOR_SLIDE_READY_JS = """async (slideIdx) => {
-    if (document.body.dataset.player === 'none') {
-        document.querySelectorAll('#deck-stage > section.slide').forEach((el, i) =>
-            el.classList.toggle('is-active', i + 1 === slideIdx));
-    }
+_WAIT_FOR_SLIDE_READY_JS = """async (targetIdx) => {
+    __ACTIVATE_CANVAS__
     if (document.fonts && document.fonts.ready) {
         await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
     }
-    const activeSlide = (__RESOLVE_SLIDE__)(slideIdx);
+    const activeSlide = (__RESOLVE_SLIDE__)(targetIdx);
     const slideImgs = activeSlide ? Array.from(activeSlide.querySelectorAll('img')) : [];
     const docImgs = Array.from(document.images || []);
     const allImgs = Array.from(new Set([...slideImgs, ...docImgs]));
@@ -4573,7 +4570,9 @@ _WAIT_FOR_SLIDE_READY_JS = """async (slideIdx) => {
             try { anim.finish(); } catch (_) {}
         }
     }
-}""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS)
+}""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS).replace(
+    "__ACTIVATE_CANVAS__", getattr(_load_runtime_utils(), "ACTIVATE_CANVAS_JS", "")
+)
 
 
 def extract_manifest_from_html(

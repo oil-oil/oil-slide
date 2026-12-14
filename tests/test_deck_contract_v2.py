@@ -191,7 +191,8 @@ class ContractTests(unittest.TestCase):
             {"html": '<img src="logo.png" style="pointer-events:none;position:absolute;inset:0;width:100%;height:100%">'
                      '<p style="position:absolute;top:180px;color:white;font-size:24px">On photo layer</p>'},
         ]
-        shell.compose_deck_file(slides, self.index)
+        shell.compose_deck_file(slides, self.index, {"contract": 2})
+        self.index.write_text(self.index.read_text().replace(">01 / 03</span>", ">99 / 12</span>"))
         first, second, third = verify.capture_html_slides(self.index, 3, self.root / "verify")["slides"]
         m = first["metrics"]
         self.assertEqual(m["headerRect"], dict(selector="header", x=82, y=61, w=378, h=38))

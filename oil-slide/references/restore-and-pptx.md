@@ -65,10 +65,11 @@
 在写第一行 HTML 之前，先对参考图目录运行本地 Pillow 骨架脚本（`< 0.5s`），把每页的真实背景色与渐变、背景纹理能量、多色光晕扩散、背景实现建议、主墨色、强调色、明暗极性、顶栏对齐锁、左右内容包围盒与估算标题字高全部直接映射到 **`1920×1080` 精确像素坐标**，保存到 `verify/layout-skeleton.json`：
 
 ```text
-<python> scripts/measure_slide_layout.py --ref-dir assets/reference --out verify/layout-skeleton.json --json
+<python> scripts/measure_slide_layout.py --contract 2 --ref-dir assets/reference --out verify/layout-skeleton.json --json
 ```
 
 关键产出字段（写 HTML 时直接照着落位，禁止盲目目测 1K 原图猜字号和边距）：
+- Contract v2 的页码在右下角，右上角留给章节角标。旧稿右上角页码用 `--contract 1`。省略参数时优先量测右下角，整套图都未检出时再取右上角。
 - `deck_summary`：`polarity`（`light`/`dark`/`mixed`）、`dominant_bg_hex`、`dominant_ink_hex`、`dominant_accent_hex`、`backdrop_recommendation`、`clean_backdrop_slides`、`header_lock`（品牌标的 `source` 和 `sample_count` 给出测量来源和样本数，页码另看 `page_num_source` 和 `page_num_sample_count`。仅用 `measured` 校对位置，`fallback` 只作排版起点）；
 - `slides[i]`：`bg_hex`、`has_gradient` / `bg_gradient`、`gradient_delta`、`bg_texture_energy`、`bg_hue_spread`、`backdrop_recommendation`（`flat_solid` / `css_micro_gradient` / `clean_backdrop_plate`）、`ink_hex`、`accent_hex`、`layout.split_x`、`layout.left_bbox` / `right_bbox`、`layout.has_right_visual_bleed`、`typography.headline_est_font_px`、`typography.hero_kpi_est_px`。
 
@@ -169,7 +170,7 @@
 - **高开销 SVG 滤镜（`expensive-svg-filter`）**：移除内联或 `data:image/svg+xml` 中的 `feTurbulence` / `feDisplacementMap` / `feConvolveMatrix`，改用轻量 CSS 渐变或 `assets/plates/` 净板。
 - **裁切残字（`residual-crop-text`）**：`assets/crops/` 或 `assets/cutouts/` 上下边缘残留切碎文字带时，收紧 `--bbox` 重裁或走路径 2 重抽干净透明素材。
 
-实色底文字按线性 sRGB 计算对比度，低于 3:1 报错，未达 4.5:1 且小于 28px 时给出警告。图片和渐变底需查看跳过项并人工复核。
+Contract v2 实色底文字按线性 sRGB 计算对比度，低于 3:1 报错，未达 4.5:1 且小于 28px 时给出警告。图片和渐变底需查看跳过项并人工复核。旧稿沿用原阈值，低于 2.2:1 报错，2.2:1 至不足 3:1 且字号至少 20px 时警告。
 
 本次生成 `verify/compare-ref-vs-html.png` 后亲自看图检查，确认标题文案、字重、超级数字比例与版式拓扑完全忠实参考图；若有偏差集中一次修改后重跑 `--skip-pptx`。若交付模式为「仅网页演示」，通过此处即可交付结束。
 

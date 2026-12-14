@@ -406,13 +406,14 @@ def evaluate_rendered_text_contrast(
     *,
     canvas_w: int = 1920,
     canvas_h: int = 1080,
+    contract: int = 1,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Check rendered-pixel WCAG 2.1 contrast for visible text boxes against their local outer band.
 
-    Returns `(blocking_hits, warning_hits)`:
-      - blocking (`low-contrast-text`): min segment contrast < 3.0 on a locally uniform backdrop.
-      - warning (`borderline-contrast-text`): 3.0 <= min segment contrast < 4.5 for fontSize < 28.
+    Legacy blocks below 2.2 and warns below 3.0 for type at least 20px.
+    Contract 2 blocks below 3.0 and warns below 4.5 for type under 28px.
     """
+    v2 = contract == 2
     blocking_hits: list[dict[str, Any]] = []
     warning_hits: list[dict[str, Any]] = []
     if not text_boxes or not shot_path or not Path(shot_path).is_file():
@@ -435,7 +436,7 @@ def evaluate_rendered_text_contrast(
     for tb in text_boxes:
         if not isinstance(tb, dict):
             continue
-        if tb.get("isSlotPlaceholder") or tb.get("contrastSkip"):
+        if tb.get("isSlotPlaceholder") or (v2 and tb.get("contrastSkip")):
             continue
         text = str(tb.get("text") or "").strip()
         if not text:
@@ -454,7 +455,7 @@ def evaluate_rendered_text_contrast(
         except (TypeError, ValueError):
             continue
 
-        if font_size <= 0 or w < 4.0 or h < 4.0:
+        if font_size <= 0 or (not v2 and font_size < 12) or w < 4.0 or h < 4.0:
             continue
         if x + w <= 0.0 or y + h <= 0.0 or x >= canvas_w or y >= canvas_h:
             continue
@@ -597,9 +598,11 @@ def evaluate_rendered_text_contrast(
             "segment": worst_seg_idx,
             "segments": n_segs,
         }
-        if worst_contrast < 3.0:
+        if worst_contrast < (3.0 if v2 else 2.2):
             blocking_hits.append({"code": "low-contrast-text", **hit})
-        elif worst_contrast < 4.5 and font_size < 28.0:
+        elif (v2 and worst_contrast < 4.5 and font_size < 28.0) or (
+            not v2 and worst_contrast < 3.0 and font_size >= 20.0
+        ):
             warning_hits.append({"code": "borderline-contrast-text", **hit})
 
     return blocking_hits, warning_hits
@@ -846,10 +849,7 @@ def capture_html_slides(
 
                 page.evaluate(
                     """async (targetIdx) => {
-                        if (document.body.dataset.player === 'none') {
-                            document.querySelectorAll('#deck-stage > section.slide').forEach((el, i) =>
-                                el.classList.toggle('is-active', i + 1 === targetIdx));
-                        }
+                        __ACTIVATE_CANVAS__
                         if (document.fonts && document.fonts.ready) {
                             await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
                         }
@@ -885,13 +885,16 @@ def capture_html_slides(
                             new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
                             new Promise(r => setTimeout(r, 500)),
                         ]);
-                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
+                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS).replace(
+                        "__ACTIVATE_CANVAS__", getattr(_load_runtime_utils(), "ACTIVATE_CANVAS_JS", "")
+                    ),
                     idx,
                 )
 
                 metrics = page.evaluate(
                     """([idx, total]) => {
                         const docEl = document.documentElement;
+                        const v2 = document.body.dataset.contract === '2';
                         const imgs = Array.from(document.images || []).map(img => ({
                             src: img.getAttribute('src'),
                             complete: img.complete,
@@ -1346,7 +1349,7 @@ def capture_html_slides(
                         // Hit-testing normally omits pointer-events:none photo layers.
                         const probeStyle = document.createElement('style');
                         probeStyle.textContent = 'body * { pointer-events: auto !important; }';
-                        document.head.appendChild(probeStyle);
+                        if (v2) document.head.appendChild(probeStyle);
                         const contrastSkip = (el, line) => {
                             const y = (line.top + line.bottom) / 2;
                             for (const f of [0.05, 0.5, 0.95]) {
@@ -1382,7 +1385,7 @@ def capture_html_slides(
                                     const textFill = parseCssRgba(cs.webkitTextFillColor);
                                     const isClipText = bgClip === 'text' || (textFill && textFill[3] < 0.15);
                                     const effAlpha = col ? Math.max(0, Math.min(1, col[3] * effOp)) : 0;
-                                    if (effAlpha > 0 && fs > 0 && !isClipText) {
+                                    if (!isClipText && (v2 ? effAlpha > 0 && fs > 0 : effAlpha >= 0.30 && fs >= 12)) {
                                         const clipBounds = getClipBounds(el);
                                         const range = document.createRange();
                                         range.selectNodeContents(tNode);
@@ -1441,7 +1444,7 @@ def capture_html_slides(
                                                 y: Math.round(lr.top * 10) / 10,
                                                 w: Math.round(lw * 10) / 10,
                                                 h: Math.round(lh * 10) / 10,
-                                                contrastSkip: contrastSkip(el, lr),
+                                                contrastSkip: v2 ? contrastSkip(el, lr) : null,
                                                 colorRgb: [col[0], col[1], col[2]],
                                                 alpha: Math.round(effAlpha * 1000) / 1000,
                                                 fontSize: Math.round(fs * 10) / 10,
@@ -1632,6 +1635,7 @@ def capture_html_slides(
                             mediaSlotCount,
                             emptyMediaSlotCount,
                             svgCount: svgs,
+                            contract: v2 ? 2 : 1,
                             roleElements,
                             headerRect,
                             pageNumRect,
@@ -1945,6 +1949,7 @@ def capture_html_slides(
             vis_text_boxes,
             canvas_w=width,
             canvas_h=height,
+            contract=m.get("contract", 1),
         )
         item["contrast_skipped"] = [
             {"id": box["id"], "reason": box["contrastSkip"]}
