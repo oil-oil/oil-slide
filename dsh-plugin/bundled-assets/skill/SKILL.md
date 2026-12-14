@@ -64,7 +64,7 @@ metadata:
 
 ## 五条核心设计原则
 
-1. **视觉世界 + 克制三角色配色 + 母图派生**：严禁套用单一默认画风；先锁定本套 `style_dna`：**1 个统一底材色（60%–75%，写清冷暖色温）+ 1 套主墨色/中性灰阶（20%–30%）+ 1 个强调色（5%–10%）**，同时写清排字方式和**能画东西的图像媒介**（摄影、插画、立体物件或实拍截图）。
+1. **按题材确定配色和画法**。从[画风方向](references/art-directions.md)的五种等权配色原型中选择，写清 `style_dna` 的媒介、颜色用途、字形与构图线索。由色彩、味道或材质定义的题材禁选黑白加一色。三个封面候选须用三种不同原型。
 
    - 定稿 `s1.png` 是本套母图，`s2..sN` 以它作图 1 派生，并显式写明「图 1 是母图：保留世界、主角、画法与配色；文字、版面与构图完全重设计，本页换〈镜头〉」（镜头按页切换，见 [画风方向](references/art-directions.md)）。
    - 封面背景有结构（柔光、渐变、网格、纸纹）时，另用图生图提取空白底图 `bg-plate.png` 作图 2；核心叙事页绝不降级成空白纸加文字。
@@ -75,9 +75,9 @@ metadata:
 
    - **配图克制**：封面与核心锚点页保留高质感视觉主角（特别是真实硬件/产品实拍的重打光氛围融合优势）；**表格页、结论页与路线图页明确允许纯排版留白**，可采用无框水平细线表、四角微页眉/页脚、克制三阶进度条与简洁 SVG 微细节，严禁为凑图硬塞边角碎图或每页过重聚光灯海报，禁用廉价彩色 `rounded-full` 胶囊徽章与未设计刺眼红字（详见 [品牌实测与构图规则](references/brand-and-canvas.md)）。
 
-4. **边距、中文轻字重与统一字阶**：演讲/画册型外边距守住 `5%–8%`，传阅/数据型可用 `3.5%–5%`；演讲型大标占画布高 `6.5%–12.5%`，传阅型 Action Title 约 `4%–6%`；全套统一同一字体家族，禁廉价毛笔书法体（书法/古籍展除外）。**中文排版默认优先偏轻、修长克制的字重（Light / Regular / Medium，300–500）**，靠字号反差、留白与对齐拉开层级，避免全篇堆砌厚重特粗黑体（`800–900` 仅限强海报标题）。
+4. **边距与字阶**。封面定稿后在 `deck_spec.json` 保存 `design_contract`，两阶段共用一份。新演示稿四周约 5% 净边，宋体标题 600–700、黑体标题 500–600、正文 400，字阶与颜色按[提示词编译](references/prompt-compiler.md)执行。
 
-5. **大白话上屏文案、正向 6 段 Brief 与忠实还原**：所有可见区域（含正文、角注、页脚和参考区）只写观众能读懂的内容与真实出处。**严禁出现内部核验与调研痕迹**（`Verified`、`To confirm`、`Search extract`、`[VERIFIED]`、`[UNVERIFIED CANDIDATE]`）、工程黑话或实验代号。演讲提示只写入 `notes/speaker-notes.md`。用正向中文 6 段结构写提示词，每页以固定【设计基线】收口（中文用 `references/design-baseline.txt`，英文用 `references/design-baseline-en.txt`，详见 [提示词编译与生图纪律](references/prompt-compiler.md)）。阶段一 `s1..sN.png` 必须是含标题与完整版式的整页设计稿，文字清单禁写 `｜` 与标题末尾多余标点；阶段二 HTML 严禁嵌入带字参考图，忠实还原体量与文案（演讲正文 `26–36px`，传阅正文/表格 `17–24px`，图注 `13–16px`）。
+5. **大白话上屏文案、正向 6 段 Brief 与忠实还原**：所有可见区域（含正文、角注、页脚和参考区）只写观众能读懂的内容与真实出处。**严禁出现内部核验与调研痕迹**（`Verified`、`To confirm`、`Search extract`、`[VERIFIED]`、`[UNVERIFIED CANDIDATE]`）、工程黑话或实验代号。演讲提示只写入 `notes/speaker-notes.md`。用正向中文 6 段结构写提示词，每页以固定【设计基线】收口（中文用 `references/design-baseline.txt`，英文用 `references/design-baseline-en.txt`，详见 [提示词编译与生图纪律](references/prompt-compiler.md)）。阶段一 `s1..sN.png` 必须是含标题与完整版式的整页设计稿，文字清单禁写 `｜` 与标题末尾多余标点；阶段二 HTML 严禁嵌入带字参考图，忠实还原确认的体量与文案。
 
 ## 主流程
 
@@ -116,7 +116,7 @@ metadata:
 ### 5–6. 多文件分片组装 HTML、核验与按需原生 `.pptx`
 **推荐先按页拆分为多文件，再由 `deck_shell.py` 确定性合并为 `web/index.html`**（避免长输出截断，并自动做 `.slide[data-slide="N"]` CSS 作用域隔离）；若宿主实测无法启动无头 Chromium，改走 `html_to_pptx.py --from-manifest` 无浏览器直出原生 `.pptx` 回退路径（保留阶段一素材，详见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)）：
 
-1. 写 `web/theme.json`（锁定 `title`、`ratio`、`font_style`、`bg`、`bg_image`、`ink`、`accent`、`motion` 与跨页共享的 `global_css`）；
+1. 新稿在 `web/theme.json` 写 `"contract": 2`。从设计契约生成颜色、字体和 `chrome`，共享品牌标、角标、页码与来源由壳统一绘制。片段按左上角 `(0,0)` 写本页内容，旧稿保留原契约。
 
 2. 按页写 `web/slides/s01.html` … `web/slides/sNN.html`（4 页及以上且宿主支持并行子 Agent 时按页并行生成，每落盘一页即可提前预览）。**局部文字或排版微调直接改对应页 HTML**，有分片时只改源分片。只有视觉重做才重画单页。
 

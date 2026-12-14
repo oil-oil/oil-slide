@@ -27,7 +27,7 @@ playwright install chromium
 
 ## 设计基线
 
-每页生图提示词末尾都会固定追加 [`references/design-baseline.txt`](references/design-baseline.txt)（英文演示对应 [`references/design-baseline-en.txt`](references/design-baseline-en.txt)）中的一段话，用于稳定版面水准、控制尺度留白、禁掉常见模板杂物并保留安静的背景细节；完整写法与实验结论见 [`references/prompt-compiler.md`](references/prompt-compiler.md)。
+每页生图提示词末尾都会固定追加 [`references/design-baseline.txt`](references/design-baseline.txt)（英文演示对应 [`references/design-baseline-en.txt`](references/design-baseline-en.txt)）中的一段话，用于统一视觉主角、净边、字重与共享标记的位置。完整写法见 [`references/prompt-compiler.md`](references/prompt-compiler.md)。
 
 ## 随附脚本清单
 

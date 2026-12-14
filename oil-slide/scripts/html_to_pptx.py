@@ -1143,6 +1143,14 @@ def add_native_textbox(
         place_x = box_x
         place_y = min_y + y_nudge
 
+    # Shared labels are single-line, nowrap objects. Keep the shell box,
+    # including its right edge, rather than padding the glyph bounds.
+    chrome = tb.get("chrome")
+    if isinstance(chrome, dict) and len(lines) == 1 and not is_rotated:
+        rect = chrome.get("rect")
+        if isinstance(rect, dict):
+            place_x, place_y, box_w, box_h = (float(rect[k]) for k in ("x", "y", "w", "h"))
+
     box = slide.shapes.add_textbox(
         px_emu(place_x),
         px_emu(place_y),
@@ -3073,6 +3081,14 @@ def validate_slide_manifest(
             if not isinstance(kind, str) or kind not in _VALID_MANIFEST_ITEM_KINDS:
                 raise ValueError(f"Slide #{idx} item #{item_idx} has invalid kind: {kind!r}")
 
+            if "chrome" in item:
+                chrome = item["chrome"]
+                rect = chrome.get("rect") if isinstance(chrome, dict) else None
+                if (not isinstance(rect, dict)
+                        or not all(_is_finite_num(rect.get(k)) for k in ("x", "y", "w", "h"))
+                        or rect["w"] <= 0 or rect["h"] <= 0):
+                    raise ValueError(f"Slide #{idx} item #{item_idx} has invalid chrome geometry")
+
             if kind == "text":
                 if "blockWidth" in item and item["blockWidth"] is not None:
                     bw = item["blockWidth"]
@@ -3648,10 +3664,13 @@ def _build_slide_from_extracted(
     raw_anim_entries: list[dict[str, Any]] = []
     anim_seq = 0
 
-    def _register_item_motion(item_obj: dict[str, Any], created_shapes: list[Any]) -> None:
+    def _register_item_shapes(item_obj: dict[str, Any], created_shapes: list[Any]) -> None:
         nonlocal anim_seq
         if not created_shapes:
             return
+        chrome = item_obj.get("chrome")
+        if isinstance(chrome, dict) and chrome.get("oid") and len(created_shapes) == 1:
+            created_shapes[0].name = str(chrome["oid"])
         m = item_obj.get("motion")
         if not isinstance(m, dict):
             return
@@ -3828,7 +3847,7 @@ def _build_slide_from_extracted(
                     _emit_direct_picture_with_borders(slide, local_p, item, x, y, w, h, tmp_dir=tmp_dir)
                     counts["img"] += 1
                     fg_emitted += 1
-                    _register_item_motion(item, list(slide.shapes)[before_n:])
+                    _register_item_shapes(item, list(slide.shapes)[before_n:])
                     continue
             cid = str(item.get("captureId") or "")
             if cid:
@@ -3867,8 +3886,7 @@ def _build_slide_from_extracted(
             counts["text"] += 1
             fg_emitted += 1
 
-        created_now = list(slide.shapes)[before_n:]
-        _register_item_motion(item, created_now)
+        _register_item_shapes(item, list(slide.shapes)[before_n:])
 
     # 3. Apply native OOXML slide transition (including p159:morph) & entrance <p:timing>
     matched_morph_ids = curr_morph_ids & prev_morph_ids
@@ -4511,6 +4529,10 @@ def _attach_external_font_guard(context: Any) -> None:
 
 
 _WAIT_FOR_SLIDE_READY_JS = """async (slideIdx) => {
+    if (document.body.dataset.player === 'none') {
+        document.querySelectorAll('#deck-stage > section.slide').forEach((el, i) =>
+            el.classList.toggle('is-active', i + 1 === slideIdx));
+    }
     if (document.fonts && document.fonts.ready) {
         await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
     }

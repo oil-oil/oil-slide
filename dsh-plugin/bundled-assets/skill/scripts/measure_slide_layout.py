@@ -838,7 +838,12 @@ def measure_slides(
     pnum_ys = [s["header"]["page_num_bbox"]["y"] for s in slide_results if s["header"]["page_num_bbox"]]
     default_side_inset = int(round(112 * rep_canvas_w / 1920))
 
+    # Brand anchors and the page counter can have different sample populations.
     header_lock = {
+        "source": "measured" if logo_xs else "fallback",
+        "sample_count": len(logo_xs),
+        "page_num_source": "measured" if pnum_rs else "fallback",
+        "page_num_sample_count": len(pnum_rs),
         "top_px": int(round(statistics.median(logo_ys))) if logo_ys else 56,
         "left_px": int(round(statistics.median(logo_xs))) if logo_xs else default_side_inset,
         "right_inset_px": int(round(rep_canvas_w - statistics.median(pnum_rs))) if pnum_rs else default_side_inset,
