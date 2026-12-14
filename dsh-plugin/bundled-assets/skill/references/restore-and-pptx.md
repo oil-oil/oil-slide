@@ -65,11 +65,12 @@
 在写第一行 HTML 之前，先对参考图目录运行本地 Pillow 骨架脚本（`< 0.5s`），把每页的真实背景色与渐变、背景纹理能量、多色光晕扩散、背景实现建议、主墨色、强调色、明暗极性、顶栏对齐锁、左右内容包围盒与估算标题字高全部直接映射到 **`1920×1080` 精确像素坐标**，保存到 `verify/layout-skeleton.json`：
 
 ```text
-<python> scripts/measure_slide_layout.py --ref-dir assets/reference --out verify/layout-skeleton.json --json
+<python> scripts/measure_slide_layout.py --contract 2 --ref-dir assets/reference --out verify/layout-skeleton.json --json
 ```
 
 关键产出字段（写 HTML 时直接照着落位，禁止盲目目测 1K 原图猜字号和边距）：
-- `deck_summary`：`polarity`（`light`/`dark`/`mixed`）、`dominant_bg_hex`、`dominant_ink_hex`、`dominant_accent_hex`、`backdrop_recommendation`、`clean_backdrop_slides`、`header_lock`（全套统一 `top_px` / `left_px` / `right_inset_px` / `logo_height_px`）；
+- Contract v2 的页码在右下角，右上角留给章节角标。旧稿右上角页码用 `--contract 1`。省略参数时优先量测右下角，整套图都未检出时再取右上角。
+- `deck_summary`：`polarity`（`light`/`dark`/`mixed`）、`dominant_bg_hex`、`dominant_ink_hex`、`dominant_accent_hex`、`backdrop_recommendation`、`clean_backdrop_slides`、`header_lock`（品牌标的 `source` 和 `sample_count` 给出测量来源和样本数，页码另看 `page_num_source` 和 `page_num_sample_count`。仅用 `measured` 校对位置，`fallback` 只作排版起点）；
 - `slides[i]`：`bg_hex`、`has_gradient` / `bg_gradient`、`gradient_delta`、`bg_texture_energy`、`bg_hue_spread`、`backdrop_recommendation`（`flat_solid` / `css_micro_gradient` / `clean_backdrop_plate`）、`ink_hex`、`accent_hex`、`layout.split_x`、`layout.left_bbox` / `right_bbox`、`layout.has_right_visual_bleed`、`typography.headline_est_font_px`、`typography.hero_kpi_est_px`。
 
 ## 三、多文件按页分片 + 确定性壳组装 HTML（`scripts/deck_shell.py`）
@@ -84,33 +85,41 @@
 <python> scripts/deck_shell.py --input fragments.json --out web/index.html --json
 ```
 
-`web/theme.json` 示例（跨页复用的类如 `.abs`、`.card`、`.slide-header` **必须**写进 `global_css`）：
+**新稿使用 Contract v2**。封面定稿时保存的 `deck_spec.json.design_contract` 在 Stage 1 编译为[非像素视觉语言](prompt-compiler.md)。Stage 2 取 `colors` 中的颜色、`font_style` 与共享元素几何，写入 `web/theme.json`。旧稿未声明 `"contract": 2` 时沿用原页眉和边距。
 
 ```json
 {
-  "title": "Deck Title",
+  "contract": 2,
+  "title": "田野记录",
   "font_style": "sans",
-  "polarity": "light",
   "bg": "#F7F8FA",
-  "bg_image": "../assets/reference/bg-plate.png",
   "ink": "#1F2328",
-  "accent": "#3A83EF",
-  "global_css": ".abs { position: absolute; }"
+  "ink_muted": "#374554",
+  "accent": "#275CA8",
+  "chrome": {
+    "logo": {"src": "../assets/crops/logo.png", "x": 88, "y": 68, "h": 44},
+    "tag": {"x": 1832, "y": 84, "anchor": "right", "font": "sans", "size": 22, "weight": 400, "color": "ink"},
+    "page": {"x": 1832, "y": 1008, "anchor": "right", "format": "{n:02} / {N:02}", "font": "mono", "size": 22, "color": "ink"},
+    "source": {"x": 88, "y": 1008, "anchor": "left", "font": "sans", "size": 22, "color": "ink_muted"}
+  }
 }
 ```
 
-单页分片 `web/slides/s01.html` 示例（也兼容 `s01.json`）：
+单页分片 `web/slides/s02.html` 只写本页内容和元数据。
 
 ```html
-<!-- slide: {"slide_number": 1, "bg": "#F7F8FA", "bg_image": "../assets/reference/bg-plate.png"} -->
+<!-- slide: {"slide_number": 2, "tag": "河谷", "source": "现场观察笔记", "chrome": true} -->
 <style>
-/* 单页 CSS 会被 deck_shell.py 自动作用域隔离到 .slide[data-slide="1"]，不会串扰其他页 */
-.hero-title { font-size: 112px; font-weight: 400; }
+.hero-title { position: absolute; left: 96px; top: 176px; font: 600 60px/1.2 var(--font-display); }
 </style>
-<div class="slide-body">
-  <h1 class="hero-title">标题文案</h1>
-</div>
+<h1 class="hero-title">雨后溪水漫过了石阶</h1>
 ```
+
+- `.slide` 的左上角是 `(0,0)`，子元素按画布像素定位。壳清零标题、段落、figure、列表和引用的默认外边距，图片为块级。局部容器内的子元素使用局部坐标。片段禁止 `oil-` 保留类名及 `[data-slide]` 选择器。
+- `theme.chrome` 中只保留实际使用的角色。Logo 默认按整图高度定位。有透明留边时同时给出 `alpha_bounds: [x,y,w,h]` 和 `source_px: [宽,高]`，壳把可见墨迹左上角对齐到 `(x,y)`，等比缩放至可见高度 `h`。文本 `anchor` 为 `left` 或 `right`，`x` 是对应边的位置。字体可用 `display/sans/mono/num`，颜色可用 `ink/ink_muted/accent/bg` 或 CSS 色值。
+- 分片默认显示已配置且有内容的共享元素。`"chrome": false` 隐藏全部，`"chrome": ["page"]` 只保留页码。页码按物理顺序从 1 计数，隐藏页码的封面仍计入总页数。自定义页码可单独使用 `<span data-role="page-num" data-format="{n:02} / {N:02}"></span>`，同页关掉共享页码以免重复。
+- 壳把共享对象放在 `.slide` 直接子级，标记 `data-oil-owned="chrome"`、`data-role` 和 `data-oid`，片段无需重画。重排或删页后重新装配，再导出原生 PPTX 图片与可编辑文本。已导出的 PPTX 页码是静态文本。
+- 默认带离线播放器。宿主控制翻页时可用 `include_player=False` 或 CLI `--no-player`，核验与导出仍按物理页序取页。
 
 > **重要工程纪律**：
 > - **CSS 作用域隔离**：`deck_shell.py` 会自动把每页 `<style>` 里的选择器加上 `.slide[data-slide="N"]` 前缀。若把通用类（如 `.abs`）只写在第 1 页 `<style>` 里，第 2–N 页会完全失效——跨页类一律写进 `web/theme.json` 的 `global_css`。
@@ -121,13 +130,11 @@
 ### `deck_shell.py` 自动内建的工程护栏
 
 1. **零构建兼容 `file://` 与图标零 404**：内联全部 CSS/JS，内置 `<link rel="icon" href="data:,">`，禁止 `fetch()` 本地 JSON。
-2. **免费商用中英文字体库与 300–900 真实字重阶梯（中文默认轻字重）**：
+2. **按角色选择真实字面**：
    - `deck_shell.py` 内置 7 套免费商用开源中英搭配（`theme.font_style`）：`"sans"`（MiSans / 普惠体 3.0 `300–900` + Plus Jakarta Sans）、`"tech"`（MiSans / 普惠体 3.0 + Space Grotesk + JetBrains Mono）、`"serif"`（思源宋体 Source Han Serif CN + Fraunces + IBM Plex Mono）、`"editorial"`（朱雀仿宋 + Instrument Serif + IBM Plex Mono）、`"poster"`（阿里妈妈数黑体 + MiSans + Syne / Space Grotesk）、`"kinetic"`（得意黑 Smiley Sans + Space Grotesk + MiSans）、`"wenkai"`（霞鹜文楷 LXGW WenKai + Plus Jakarta Sans）；
-   - 页面 CSS 统一使用 `var(--font-display)` / `var(--font-sans)` / `var(--font-num)` / `var(--font-mono)`；**中文标题与正文默认优先 `300–500`（Light / Regular / Medium）偏轻、修长克制的字重**，靠字号反差、留白与对齐拉开层级，避免默认堆砌厚重特粗黑体（仅当参考原稿明确使用强海报粗体时才设 `font-weight: 700–900`）；未装字体宿主回退时仍保留完整字重阶梯；
-   - 字体尺度与零漂移铁律（`1920×1080`）：**阶段二是忠实还原 `s1..sN.png`，不是重新设计**。优先对齐 `measure_slide_layout.py` 实测的 `headline_est_font_px`（±15%）、`hero_kpi_est_px`（±15%）与外边距，并按表达模式与参考图等比拉足字号与墨量：
-     - **现场演讲 / 展示型**：页眉/页码 `22–28px`，二级标题与序号 `36–64px`（常规至中粗 `400–500`，靠字号与留白拉出层级，避免特粗黑体），正文/列表/说明 `26–36px`（绝不写网页式 `14–18px` 小字），表头/图注 `22–28px`，大 KPI 数字 `140–260px`（`tabular-nums`）；无参考值时兜底：封面主标 `104–140px`、内容主标 `84–116px`、正文 `26–34px`；
-     - **脱手传阅 / 管理咨询 / 数据报告型**：Action Title `42–58px`（常规至中粗 `400–500`，靠字号与留白拉出层级，避免特粗黑体）、单行副标 `22–26px`、模块小标 `24–30px`、正文/要点/数据表格 `17–24px`、坐标轴与底部来源 `13–16px`；
-     - **通用锁定**：**逐字锁死文案**（不凭空加删行），**锁死色值与分隔线粗细**（不把黑字改橙或把实线淡化成浅灰），**锁死图表包围盒高度与点/柱密度**（视觉非背景墨量比 `ink_parity.nonbg_ratio` 保持在 `0.80–1.20`）。
+   - 页面 CSS 统一使用 `var(--font-display)`、`var(--font-sans)`、`var(--font-num)`、`var(--font-mono)`。宋体标题 600–700，黑体标题 500–600，正文与图注 400。只选实际可用字面，数字用 `tabular-nums`。灰字只用 `ink_muted`，与底色的对比度 ≥ 7:1。
+   - 1920×1080 演示稿按 `22/28/40/60/88/132` 六档安排来源页码、正文、小标题、内容标题、章节与封面。按最近字阶和网格线对齐，调整超过实测值 12% 时保留测量结果，在分片头记录 `"off_scale": true`。传阅稿和竖版按实际读距另定字阶。
+   - **通用锁定**：**逐字锁死文案**（不凭空加删行），**锁死色值与分隔线粗细**（不把黑字改橙或把实线淡化成浅灰），**锁死图表包围盒高度与点/柱密度**（视觉非背景墨量比 `ink_parity.nonbg_ratio` 保持在 `0.80–1.20`）。
 3. **无黑边无缝视口缩放、分页打印与触屏翻页**：`html, body` 动态同步当前页 `data-bg`（零黑边、零阴影）；`.deck-stage` 锁定 `position: absolute; left: 50%; top: 50%; width: 1920px; height: 1080px;` 并用 JS `fitStage()` 做 `translate(-50%, -50%) scale(Math.min(innerWidth/1920, innerHeight/1080))`；`?slide=1..N` 自动激活 `body.capture-mode` 隐藏控件与触屏热区；内置 `@media print`（`@page { size: 1920px 1080px; margin: 0; }`，自动展开全页、解除缩放并按页分页，浏览器直接打印/另存 PDF 即为标准 16:9 演示稿）以及触屏设备的左右隐形点击翻页热区与左右滑动翻页（桌面精细指针下自动隐藏热区）。
 4. **跨端字体、字距与数据一致性纪律**：
    - **PPTX 友好 DOM**：全部文字保持真实 HTML 文本（不栅格化）；容器与留白遵循 [品牌实测与构图规则](brand-and-canvas.md)。需要原生形状或边框的元素使用清晰 CSS `background` / `border` / `border-radius`，由 `html_to_pptx.py` 1:1 转为原生对象与图片边框。
@@ -156,12 +163,14 @@
 
 按[主流程](../SKILL.md)区分硬错误与软建议。`fidelity_issues` 属于还原建议，先对照原稿判断偏差。
 - **背景不一致（`background-mismatch`）**：设计稿底色偏离（ΔE > 12）或原稿带纸纹/肌理而 HTML 退化为平涂时，可复用 `bg-plate.png` 或为该页生成去字净板写入 `bg_image`。
-- **标题缩水或层级塌陷（`headline-scale`）**：HTML 标题高度低于设计稿的 80% 或标题框内墨量密度低于设计稿的 55% 时，按 `measure_slide_layout.py` 量出的 `headline_est_font_px`（`headline_px`）与匹配原稿的字重（中文默认 `300–500` 轻/常规字重，原稿特粗海报标再给 `700–900`）拉足标题体量。
+- **标题缩水或层级塌陷（`headline-scale`）**：HTML 标题高度低于设计稿的 80% 或标题框内墨量密度低于设计稿的 55% 时，按 `measure_slide_layout.py` 量出的 `headline_est_font_px`（`headline_px`）与匹配原稿的字重拉足标题体量。
 - **多出原稿没有的文字（`extra-text`）**：HTML 可见字数超出 `prompts/sN.txt` 逐字清单 30% 以上时，只保留设计稿上已有的文字，删掉自行添加的段落、解说或页脚。
 
 下列结构问题须修复并复验。
 - **高开销 SVG 滤镜（`expensive-svg-filter`）**：移除内联或 `data:image/svg+xml` 中的 `feTurbulence` / `feDisplacementMap` / `feConvolveMatrix`，改用轻量 CSS 渐变或 `assets/plates/` 净板。
 - **裁切残字（`residual-crop-text`）**：`assets/crops/` 或 `assets/cutouts/` 上下边缘残留切碎文字带时，收紧 `--bbox` 重裁或走路径 2 重抽干净透明素材。
+
+Contract v2 实色底文字按线性 sRGB 计算对比度，低于 3:1 报错，未达 4.5:1 且小于 28px 时给出警告。图片和渐变底需查看跳过项并人工复核。旧稿沿用原阈值，低于 2.2:1 报错，2.2:1 至不足 3:1 且字号至少 20px 时警告。
 
 本次生成 `verify/compare-ref-vs-html.png` 后亲自看图检查，确认标题文案、字重、超级数字比例与版式拓扑完全忠实参考图；若有偏差集中一次修改后重跑 `--skip-pptx`。若交付模式为「仅网页演示」，通过此处即可交付结束。
 
@@ -203,7 +212,7 @@ pdftoppm -png -r 150 verify/deck.pdf verify/pptx-page
 | --- | --- | --- |
 | `<1920px` 浏览器视口页面被裁切或压成方框 | 手写 CSS `scale(calc(...))` 或 flex-shrink 压缩舞台 | 统一使用 `scripts/deck_shell.py` 壳组装，内置绝对居中 + JS `fitStage()` |
 | 中间微调阶段每次等 15–30 秒 | 每轮 HTML 修改都触发 LibreOffice `.pptx` 渲染 | HTML 精修全程传 `--skip-pptx`，仅终稿按需跑一次 `html_to_pptx.py` + 终审 |
-| macOS 无头浏览器中文标题字重异常 | `PingFangSC-Semibold` 排在 `HiraginoSansGB-W6` 前，或宋体字重绑定缺失 | 使用 `deck_shell.py` 内置 `@font-face` 顺序（无衬线 `HiraginoSansGB-W6` 在先，衬线按 `400–600` 常规/中等字重渲染） |
+| macOS 无头浏览器中文标题字重异常 | `PingFangSC-Semibold` 排在 `HiraginoSansGB-W6` 前，或宋体字重绑定缺失 | 使用 `deck_shell.py` 内置 `@font-face` 顺序（无衬线 `HiraginoSansGB-W6` 在先，衬线标题核实 `600–700` 字面） |
 | 还原后坐标、配色或字高偏离参考图 | 凭肉眼估测 1K 原图像素 | 先跑 `scripts/measure_slide_layout.py` 读取 `1920×1080` 实测骨架与色值 |
 | PPTX 中软阴影边缘发灰或出现锯齿色边 | 纯色画布上使用了半透明 alpha 抠图 | 改用 `crop_asset.py --remove-bg none --fade-edge ... --matte-bg "#HEX"` 输出精确匹配底色的不透明图 |
 | PPTX 大标或大数字出现字距粘连/意外换行 | 粗体设了负 `letter-spacing` 或 `>= 800` 映射 `Arial Black` 变宽 | 粗体大标与 KPI 设 `letter-spacing: 0`，或改用 `font-weight: 700` 并预留行宽 |

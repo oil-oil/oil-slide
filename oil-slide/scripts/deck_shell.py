@@ -27,6 +27,7 @@ from typing import Any
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
+from _deck_contract import CANVAS_RESET, project_fragment, render_chrome, split_fragment_source
 from reference_images import find_baked_reference_embeds
 
 CANVAS_PRESETS: dict[str, tuple[int, int, str]] = {
@@ -404,7 +405,7 @@ def _build_header_html(header_cfg: dict[str, Any], slide_num: int, total_slides:
     return f'        <header class="slide-header">{left_html}{right_html}</header>'
 
 
-def lint_deck_html(html_text: str) -> list[str]:
+def lint_deck_html(html_text: str, *, include_player: bool = True) -> list[str]:
     """Static guardrails matching verify_deck & tool runtime checks."""
     warnings: list[str] = []
     baked = find_baked_reference_embeds(html_text)
@@ -419,7 +420,7 @@ def lint_deck_html(html_text: str) -> list[str]:
         warnings.append('Missing <link rel="icon" href="data:,">.')
     if "deck-stage" not in html_text:
         warnings.append("Missing .deck-stage container.")
-    if "URLSearchParams" not in html_text:
+    if include_player and "URLSearchParams" not in html_text:
         warnings.append("Missing ?slide=1..N URLSearchParams handler.")
     if "fetch(" in html_text:
         warnings.append("Avoid fetch() in web/index.html so file:// works without CORS errors.")
@@ -633,12 +634,6 @@ def scope_slide_css(css_text: str, slide_pos: int) -> str:
 
 
 _SLIDE_META_COMMENT_RE = re.compile(r"^\s*<!--\s*slide\s*:\s*(\{.*?\})\s*-->", re.IGNORECASE | re.DOTALL)
-_STYLE_TAG_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.IGNORECASE | re.DOTALL)
-_OUTER_SECTION_RE = re.compile(
-    r"^\s*<section\b([^>]*)>(.*)</section>\s*$",
-    re.IGNORECASE | re.DOTALL,
-)
-_HTML_ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
 
 
 def parse_slide_fragment_html(text: str, default_slide_number: int = 1) -> dict[str, Any]:
@@ -661,39 +656,17 @@ def parse_slide_fragment_html(text: str, default_slide_number: int = 1) -> dict[
             raise ValueError(f"Invalid <!-- slide: {{...}} --> JSON metadata: {exc}") from exc
         working = working[m_meta.end() :]
 
-    css_parts: list[str] = []
-
-    def _collect_style(match: re.Match[str]) -> str:
-        block = (match.group(1) or "").strip()
-        if block:
-            css_parts.append(block)
-        return ""
-
-    working = _STYLE_TAG_RE.sub(_collect_style, working).strip()
-
-    m_sec = _OUTER_SECTION_RE.match(working)
-    if m_sec:
-        attrs_raw = m_sec.group(1) or ""
-        attrs: dict[str, str] = {}
-        for k, v1, v2 in _HTML_ATTR_RE.findall(attrs_raw):
-            attrs[k.lower()] = v1 if v1 != "" else v2
-        cls = attrs.get("class", "")
-        if "slide" in cls.split() or "data-slide" in attrs or "data-bg" in attrs:
-            if "slide_number" not in meta and attrs.get("data-slide", "").isdigit():
-                meta["slide_number"] = int(attrs["data-slide"])
-            if "bg" not in meta and attrs.get("data-bg"):
-                meta["bg"] = attrs["data-bg"]
-            if "bg_image" not in meta and "data-bg-image" in attrs:
-                meta["bg_image"] = attrs["data-bg-image"]
-            if "polarity" not in meta and attrs.get("data-polarity"):
-                meta["polarity"] = attrs["data-polarity"]
-            if "tier" not in meta and attrs.get("data-tier"):
-                meta["tier"] = attrs["data-tier"]
-            if "transition" not in meta and attrs.get("data-transition"):
-                meta["transition"] = attrs["data-transition"]
-            if "transition_dur" not in meta and attrs.get("data-transition-dur"):
-                meta["transition_dur"] = attrs["data-transition-dur"]
-            working = (m_sec.group(2) or "").strip()
+    working, css_parts, attrs, reserved = split_fragment_source(working)
+    # The contract is not known until assembly. Preserve evidence even when
+    # a reserved class was on a removed section or style element.
+    if reserved:
+        meta["_reserved_class"] = True
+    if "slide_number" not in meta and attrs.get("data-slide", "").isdigit():
+        meta["slide_number"] = int(attrs["data-slide"])
+    for key in ("bg", "bg_image", "polarity", "tier", "transition", "transition_dur"):
+        name = "data-" + key.replace("_", "-")
+        if key not in meta and name in attrs and (attrs[name] or key == "bg_image"):
+            meta[key] = attrs[name]
 
     slide_num = int(meta.get("slide_number") or default_slide_number)
     result: dict[str, Any] = {**meta, "slide_number": slide_num}
@@ -714,6 +687,10 @@ def serialize_slide_fragment_html(slide: dict[str, Any]) -> str:
         "polarity",
         "tier",
         "include_header",
+        "tag",
+        "source",
+        "chrome",
+        "off_scale",
         "transition",
         "transition_dur",
     )
@@ -792,6 +769,67 @@ def resolve_deck_lang(
     return "en"
 
 
+def _legacy_header_css(header_cfg: dict[str, Any] | None) -> str:
+    hdr_top = int(header_cfg.get("top", 56)) if header_cfg else 56
+    hdr_left = int(header_cfg.get("left", 112)) if header_cfg else 112
+    hdr_right = int(header_cfg.get("right", 112)) if header_cfg else 112
+    hdr_color = str(header_cfg.get("color") or "var(--ink)") if header_cfg else "var(--ink)"
+    hdr_page_color = str(header_cfg.get("page_num_color") or "var(--ink-muted)") if header_cfg else "var(--ink-muted)"
+
+    return f"""    .slide-header {{
+      position: absolute;
+      top: {hdr_top}px;
+      left: {hdr_left}px;
+      right: {hdr_right}px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      z-index: 20;
+      color: {hdr_color};
+    }}
+
+    .brand-lockup {{
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }}
+
+    .brand-logo {{
+      display: block;
+      height: 42px;
+      width: auto;
+      object-fit: contain;
+    }}
+
+    .brand-logo-svg {{
+      display: inline-flex;
+      align-items: center;
+    }}
+
+    .brand-logo-svg svg {{
+      height: 100%;
+      width: auto;
+      display: block;
+    }}
+
+    .brand-name {{
+      font-family: var(--font-sans);
+      font-size: 25px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      line-height: 1;
+    }}
+
+    .page-num {{
+      font-family: var(--font-sans);
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      font-variant-numeric: tabular-nums;
+      color: {hdr_page_color};
+    }}"""
+
+
 def assemble_deck_html(
     slides: list[dict[str, Any]],
     theme: dict[str, Any] | None = None,
@@ -801,6 +839,7 @@ def assemble_deck_html(
     width: int | None = None,
     height: int | None = None,
     lang: str | None = None,
+    include_player: bool = True,
 ) -> str:
     """Assemble a complete self-contained HTML presentation from per-slide fragments.
 
@@ -828,7 +867,11 @@ def assemble_deck_html(
           - bg_image (str, optional; deck-wide default backdrop image path)
           - tokens (dict of extra CSS custom properties)
           - global_css (str; shared CSS injected after shell defaults)
-          - header (dict; optional pixel-locked shared header config)
+          - header (dict; legacy shared header)
+          - contract (2 opts into a zero-origin canvas and shared chrome)
+          - chrome (logo, tag, page and source projected from slide metadata)
+    include_player:
+        False for a script-free canvas controlled by the embedding host.
     title:
         Optional HTML <title> override.
     """
@@ -884,8 +927,10 @@ def assemble_deck_html(
         default_polarity = _infer_polarity(default_bg_hex)
 
     default_ink = str(theme_cfg.get("ink") or ("#1A1F1C" if default_polarity == "light" else "#F4F7FB")).strip()
+    contract_v2 = theme_cfg.get("contract") == 2
+    muted_light = "#485450" if contract_v2 else "#5B635E"
     default_ink_muted = str(
-        theme_cfg.get("ink_muted") or ("#5B635E" if default_polarity == "light" else "#9FB0C9")
+        theme_cfg.get("ink_muted") or (muted_light if default_polarity == "light" else "#9FB0C9")
     ).strip()
     default_accent = str(theme_cfg.get("accent") or "#4D6BFE").strip()
     default_surface = str(
@@ -910,13 +955,20 @@ def assemble_deck_html(
             extra_token_lines.append(f"      {key}: {v};")
     extra_tokens_block = ("\n" + "\n".join(extra_token_lines)) if extra_token_lines else ""
 
-    # Header geometry overrides
-    header_cfg = theme_cfg.get("header") if isinstance(theme_cfg.get("header"), dict) else None
-    hdr_top = int(header_cfg.get("top", 56)) if header_cfg else 56
-    hdr_left = int(header_cfg.get("left", 112)) if header_cfg else 112
-    hdr_right = int(header_cfg.get("right", 112)) if header_cfg else 112
-    hdr_color = str(header_cfg.get("color") or "var(--ink)") if header_cfg else "var(--ink)"
-    hdr_page_color = str(header_cfg.get("page_num_color") or "var(--ink-muted)") if header_cfg else "var(--ink-muted)"
+    header_cfg = theme_cfg.get("header") if not contract_v2 and isinstance(theme_cfg.get("header"), dict) else None
+    # Scope shell geometry to its own DOM. Content can use ordinary class names
+    # such as deck-controls without inheriting fixed positions from the player.
+    body_child = "body > " if contract_v2 else ""
+    child = "> " if contract_v2 else ""
+    tap_child = "body > .deck-tapzones > " if contract_v2 else ""
+    main_child = "body > main > " if contract_v2 else ""
+    stage_child = ":where(#deck-stage) > " if contract_v2 else ""
+    canvas_defaults = CANVAS_RESET if contract_v2 else _legacy_header_css(header_cfg)
+    contract_attr = ' data-contract="2"' if contract_v2 else ''
+    player_attr = '' if include_player else ' data-player="none"'
+    stage_fit = "" if include_player else (
+        f" scale(min(100vw / {canvas_w}px, 100vh / {canvas_h}px))"
+    )
 
     global_css = (theme_cfg.get("global_css") or "").strip()
 
@@ -945,6 +997,12 @@ def assemble_deck_html(
                 slide_transition_dur = None
         slide_css = (slide.get("css") or "").strip()
         slide_html = (slide.get("html") or "").strip()
+
+        if contract_v2:
+            if slide.get("_reserved_class"):
+                raise ValueError("Contract 2 reserves oil- class names for shell elements")
+            slide_html = project_fragment(slide_html, slide_css, pos, total_slides)
+            slide_html += render_chrome(theme_cfg.get("chrome", {}), slide, pos, total_slides, canvas_w)
 
         if slide_css:
             scoped_css = scope_slide_css(slide_css, pos)
@@ -992,7 +1050,7 @@ def assemble_deck_html(
     resolved_lang = resolve_deck_lang(slides, title=deck_title, theme=theme_cfg, lang=lang)
     escaped_lang = html_lib.escape(resolved_lang, quote=True)
 
-    return f"""<!DOCTYPE html>
+    document = f"""<!DOCTYPE html>
 <html lang="{escaped_lang}">
 <head>
   <meta charset="UTF-8" />
@@ -1036,26 +1094,26 @@ def assemble_deck_html(
       box-shadow: none;
     }}
 
-    .deck-viewport {{
+    {body_child}.deck-viewport {{
       position: relative;
       width: 100vw;
       height: 100vh;
       overflow: hidden;
     }}
 
-    .deck-stage {{
+    {main_child}.deck-stage {{
       position: absolute;
       left: 50%;
       top: 50%;
       width: {canvas_w}px;
       height: {canvas_h}px;
-      transform: translate(-50%, -50%);
+      transform: translate(-50%, -50%){stage_fit};
       transform-origin: center center;
       overflow: hidden;
       box-shadow: none;
     }}
 
-    .slide {{
+    {stage_child}.slide {{
       position: absolute;
       inset: 0;
       width: {canvas_w}px;
@@ -1064,23 +1122,23 @@ def assemble_deck_html(
       overflow: hidden;
     }}
 
-    .slide.is-active {{
+    {stage_child}.slide.is-active {{
       display: block;
       z-index: 2;
     }}
 
-    .slide.is-leaving {{
+    {stage_child}.slide.is-leaving {{
       display: block;
       z-index: 1;
       pointer-events: none;
     }}
 
-    .slide.is-entering {{
+    {stage_child}.slide.is-entering {{
       display: block;
       z-index: 3;
     }}
 
-    .deck-morph-underlay {{
+    {stage_child}.deck-morph-underlay {{
       position: absolute;
       inset: 0;
       width: {canvas_w}px;
@@ -1099,8 +1157,8 @@ def assemble_deck_html(
       pointer-events: auto !important;
     }}
 
-    body.capture-mode .slide.is-leaving,
-    body.capture-mode .deck-morph-underlay {{
+    body.capture-mode {stage_child}.slide.is-leaving,
+    body.capture-mode {stage_child}.deck-morph-underlay {{
       display: none !important;
     }}
 
@@ -1111,60 +1169,9 @@ def assemble_deck_html(
       transition: none !important;
     }}
 
-    .slide-header {{
-      position: absolute;
-      top: {hdr_top}px;
-      left: {hdr_left}px;
-      right: {hdr_right}px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      z-index: 20;
-      color: {hdr_color};
-    }}
+{canvas_defaults}
 
-    .brand-lockup {{
-      display: flex;
-      align-items: center;
-      gap: 12px;
-    }}
-
-    .brand-logo {{
-      display: block;
-      height: 42px;
-      width: auto;
-      object-fit: contain;
-    }}
-
-    .brand-logo-svg {{
-      display: inline-flex;
-      align-items: center;
-    }}
-
-    .brand-logo-svg svg {{
-      height: 100%;
-      width: auto;
-      display: block;
-    }}
-
-    .brand-name {{
-      font-family: var(--font-sans);
-      font-size: 25px;
-      font-weight: 700;
-      letter-spacing: 0.03em;
-      line-height: 1;
-    }}
-
-    .page-num {{
-      font-family: var(--font-sans);
-      font-size: 22px;
-      font-weight: 600;
-      letter-spacing: 0.06em;
-      font-variant-numeric: tabular-nums;
-      color: {hdr_page_color};
-    }}
-
-    .deck-controls {{
+    {body_child}.deck-controls {{
       position: fixed;
       right: 24px;
       bottom: 20px;
@@ -1186,21 +1193,21 @@ def assemble_deck_html(
       user-select: none;
     }}
 
-    body[data-polarity="light"] .deck-controls {{
+    body[data-polarity="light"] {child}.deck-controls {{
       background: rgba(255, 255, 255, 0.76);
       color: #1F2421;
       border: 1px solid rgba(26, 31, 28, 0.12);
     }}
 
-    .deck-controls.is-idle {{
+    {body_child}.deck-controls.is-idle {{
       opacity: 0.16;
     }}
 
-    .deck-controls:hover {{
+    {body_child}.deck-controls:hover {{
       opacity: 1;
     }}
 
-    .deck-controls button {{
+    {body_child}.deck-controls button {{
       border: none;
       background: transparent;
       color: inherit;
@@ -1215,22 +1222,22 @@ def assemble_deck_html(
       padding: 0;
     }}
 
-    .deck-controls button:hover {{
+    {body_child}.deck-controls button:hover {{
       background: rgba(127, 127, 127, 0.18);
     }}
 
-    .deck-controls .ctrl-counter {{
+    {body_child}.deck-controls .ctrl-counter {{
       min-width: 54px;
       text-align: center;
       letter-spacing: 0.06em;
     }}
 
-    body.capture-mode .deck-controls,
-    body.studio-embed .deck-controls {{
+    body.capture-mode {child}.deck-controls,
+    body.studio-embed {child}.deck-controls {{
       display: none !important;
     }}
 
-    .deck-tapzones {{
+    {body_child}.deck-tapzones {{
       position: fixed;
       inset: 0;
       z-index: 90;
@@ -1238,31 +1245,31 @@ def assemble_deck_html(
       pointer-events: none;
     }}
 
-    .deck-tapzone {{
+    {tap_child}.deck-tapzone {{
       height: 100%;
       pointer-events: auto;
       touch-action: manipulation;
       -webkit-tap-highlight-color: transparent;
     }}
 
-    .deck-tapzone--prev,
-    .deck-tapzone--next {{
+    {tap_child}.deck-tapzone--prev,
+    {tap_child}.deck-tapzone--next {{
       flex: 0 0 28%;
     }}
 
-    .deck-tapzone--mid {{
+    {tap_child}.deck-tapzone--mid {{
       flex: 1 1 auto;
       pointer-events: none;
     }}
 
     @media (hover: hover) and (pointer: fine) {{
-      .deck-tapzones {{
+      {body_child}.deck-tapzones {{
         display: none !important;
       }}
     }}
 
-    body.capture-mode .deck-tapzones,
-    body.studio-embed .deck-tapzones {{
+    body.capture-mode {child}.deck-tapzones,
+    body.studio-embed {child}.deck-tapzones {{
       display: none !important;
     }}
 
@@ -1288,14 +1295,14 @@ def assemble_deck_html(
         background: #FFFFFF !important;
       }}
 
-      .deck-viewport {{
+      {body_child}.deck-viewport {{
         position: static !important;
         width: {canvas_w}px !important;
         height: auto !important;
         overflow: visible !important;
       }}
 
-      .deck-stage {{
+      {main_child}.deck-stage {{
         position: static !important;
         left: auto !important;
         top: auto !important;
@@ -1305,7 +1312,7 @@ def assemble_deck_html(
         overflow: visible !important;
       }}
 
-      .slide {{
+      {stage_child}.slide {{
         position: relative !important;
         inset: auto !important;
         display: block !important;
@@ -1321,7 +1328,7 @@ def assemble_deck_html(
         page-break-inside: avoid;
       }}
 
-      .slide:last-child {{
+      {stage_child}.slide:last-child {{
         break-after: auto;
         page-break-after: auto;
       }}
@@ -1331,21 +1338,32 @@ def assemble_deck_html(
         pointer-events: auto !important;
       }}
 
-      .deck-controls,
-      .deck-tapzones,
-      .deck-morph-underlay {{
+      {body_child}.deck-controls,
+      {body_child}.deck-tapzones,
+      {stage_child}.deck-morph-underlay {{
         display: none !important;
       }}
     }}
 {global_css_section}{slides_css_section}  </style>
 </head>
-<body data-polarity="{default_polarity}" data-bg="{escaped_bg}" data-motion="{motion_preset}" data-ratio="{ratio_str}" data-canvas="{canvas_w}x{canvas_h}">
+<body data-polarity="{default_polarity}" data-bg="{escaped_bg}" data-motion="{motion_preset}" data-ratio="{ratio_str}" data-canvas="{canvas_w}x{canvas_h}"{contract_attr}{player_attr}>
   <main class="deck-viewport">
     <div class="deck-stage" id="deck-stage">
 {sections_html}
     </div>
   </main>
+"""
+    if not include_player and re.search(r"<script\b", document, re.I):
+        raise ValueError("A script-free canvas cannot contain fragment scripts")
+    if include_player:
+        document += _offline_player(total_slides, canvas_w, canvas_h, contract_v2)
+    return document + "</body>\n</html>\n"
 
+
+def _offline_player(total_slides: int, canvas_w: int, canvas_h: int, contract_v2: bool) -> str:
+    direct = ":scope > " if contract_v2 else ""
+    skip_chrome = "ch.dataset.oilOwned === 'chrome' || " if contract_v2 else ""
+    return f"""
   <div class="deck-tapzones" id="deck-tapzones" aria-hidden="true">
     <div class="deck-tapzone deck-tapzone--prev" id="deck-tap-prev"></div>
     <div class="deck-tapzone deck-tapzone--mid"></div>
@@ -1367,7 +1385,7 @@ def assemble_deck_html(
       const nextBtn = document.getElementById('deck-next');
       const tapPrev = document.getElementById('deck-tap-prev');
       const tapNext = document.getElementById('deck-tap-next');
-      const slides = Array.from(stage.querySelectorAll('.slide'));
+      const slides = Array.from(stage.querySelectorAll('{direct}.slide'));
       const total = slides.length;
       let currentIndex = 0;
       let lastNotifiedSlideIndex = -1;
@@ -1432,7 +1450,7 @@ def assemble_deck_html(
         slides.forEach((el) => {{
           el.classList.remove('is-leaving', 'is-entering');
         }});
-        stage.querySelectorAll('.deck-morph-underlay').forEach((n) => n.remove());
+        stage.querySelectorAll('{direct}.deck-morph-underlay').forEach((n) => n.remove());
       }}
 
       function fitStage() {{
@@ -1530,7 +1548,7 @@ def assemble_deck_html(
         let container = slideEl;
         const direct = Array.from(slideEl.children).filter((ch) => {{
           const tag = ch.tagName.toUpperCase();
-          if (tag === 'HEADER' || ch.classList.contains('slide-header')) return false;
+          if ({skip_chrome}tag === 'HEADER' || ch.classList.contains('slide-header')) return false;
           if (tag === 'SCRIPT' || tag === 'STYLE') return false;
           if (isFullBleedBackdrop(ch)) return false;
           return true;
@@ -1544,7 +1562,7 @@ def assemble_deck_html(
         }}
         const candidates = Array.from(container.children).filter((ch) => {{
           const tag = ch.tagName.toUpperCase();
-          if (tag === 'HEADER' || ch.classList.contains('slide-header')) return false;
+          if ({skip_chrome}tag === 'HEADER' || ch.classList.contains('slide-header')) return false;
           if (tag === 'SCRIPT' || tag === 'STYLE') return false;
           if (ch.getAttribute('data-anim') === 'none' || isClickStep(ch)) return false;
           if (isFullBleedBackdrop(ch)) return false;
@@ -1846,7 +1864,7 @@ def assemble_deck_html(
           const nonMorphDelay = Math.round(plan.dur * 0.30);
           const nonMorphDur = Math.round(plan.dur * 0.54);
           Array.from(toSlide.children).forEach((ch) => {{
-            if (ch.classList.contains('slide-header') || ch.tagName.toUpperCase() === 'HEADER') return;
+            if ({skip_chrome}ch.classList.contains('slide-header') || ch.tagName.toUpperCase() === 'HEADER') return;
             if (ch.classList.contains('is-step-hidden')) return;
             if (morphMatchedSet.has(ch)) return;
             for (const m of morphMatchedSet) {{
@@ -2126,8 +2144,6 @@ def assemble_deck_html(
       }};
     }})();
   </script>
-</body>
-</html>
 """
 
 
@@ -2170,6 +2186,7 @@ def compose_deck_file(
     width: int | None = None,
     height: int | None = None,
     lang: str | None = None,
+    include_player: bool = True,
 ) -> dict[str, Any]:
     """Assemble and write web/index.html, returning a structured summary with lint warnings."""
     canvas_w, canvas_h, ratio_str = resolve_canvas_dimensions(
@@ -2177,7 +2194,8 @@ def compose_deck_file(
     )
     resolved_lang = resolve_deck_lang(slides, title=title, theme=theme, lang=lang)
     html_text = assemble_deck_html(
-        slides=slides, theme=theme, title=title, ratio=ratio, width=width, height=height, lang=resolved_lang
+        slides=slides, theme=theme, title=title, ratio=ratio, width=width, height=height, lang=resolved_lang,
+        include_player=include_player,
     )
     out_abs = out_path.resolve()
     out_abs.parent.mkdir(parents=True, exist_ok=True)
@@ -2188,7 +2206,7 @@ def compose_deck_file(
         "lang": resolved_lang,
         "canvas": {"width": canvas_w, "height": canvas_h, "ratio": ratio_str},
         "lines": len(html_text.splitlines()),
-        "warnings": lint_deck_html(html_text),
+        "warnings": lint_deck_html(html_text, include_player=include_player),
     }
     summary["bytes"] = _publish_deck(out_abs, html_text, len(slides))
     return summary
@@ -2242,6 +2260,7 @@ def assemble_from_slides_dir(
     width: int | None = None,
     height: int | None = None,
     lang: str | None = None,
+    include_player: bool = True,
 ) -> dict[str, Any]:
     """Load per-slide `.html`/`.json` files from `slides_dir` + optional `theme.json` and assemble `out_path`."""
     slides_dir_abs = Path(slides_dir).resolve()
@@ -2266,6 +2285,7 @@ def assemble_from_slides_dir(
         width=width,
         height=height,
         lang=lang,
+        include_player=include_player,
     )
 
 
@@ -2297,6 +2317,7 @@ def main() -> int:
     parser.add_argument("--ratio", "--aspect-ratio", dest="ratio", type=str, default=None, help="Canvas aspect ratio: 16:9 (default), 3:4, 9:16, 1:1, or WxH")
     parser.add_argument("--width", type=int, default=None, help="Explicit canvas width override (px)")
     parser.add_argument("--height", type=int, default=None, help="Explicit canvas height override (px)")
+    parser.add_argument("--no-player", action="store_true", help="Emit a script-free canvas without offline navigation")
     parser.add_argument("--out", type=Path, required=True, help="Output HTML path (e.g. web/index.html)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()
@@ -2360,6 +2381,7 @@ def main() -> int:
         width=args.width if args.width is not None else payload_w,
         height=args.height if args.height is not None else payload_h,
         lang=effective_lang,
+        include_player=not args.no_player,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

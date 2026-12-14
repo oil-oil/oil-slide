@@ -406,13 +406,14 @@ def evaluate_rendered_text_contrast(
     *,
     canvas_w: int = 1920,
     canvas_h: int = 1080,
+    contract: int = 1,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Check rendered-pixel WCAG 2.1 contrast for visible text boxes against their local outer band.
 
-    Returns `(blocking_hits, warning_hits)`:
-      - blocking (`low-contrast-text`): min segment contrast < 2.2 on a locally uniform backdrop.
-      - warning (`borderline-contrast-text`): 2.2 <= min segment contrast < 3.0 for fontSize >= 20.
+    Legacy blocks below 2.2 and warns below 3.0 for type at least 20px.
+    Contract 2 blocks below 3.0 and warns below 4.5 for type under 28px.
     """
+    v2 = contract == 2
     blocking_hits: list[dict[str, Any]] = []
     warning_hits: list[dict[str, Any]] = []
     if not text_boxes or not shot_path or not Path(shot_path).is_file():
@@ -435,7 +436,7 @@ def evaluate_rendered_text_contrast(
     for tb in text_boxes:
         if not isinstance(tb, dict):
             continue
-        if tb.get("isSlotPlaceholder"):
+        if tb.get("isSlotPlaceholder") or (v2 and tb.get("contrastSkip")):
             continue
         text = str(tb.get("text") or "").strip()
         if not text:
@@ -454,7 +455,7 @@ def evaluate_rendered_text_contrast(
         except (TypeError, ValueError):
             continue
 
-        if font_size < 12.0 or w < 4.0 or h < 4.0:
+        if font_size <= 0 or (not v2 and font_size < 12) or w < 4.0 or h < 4.0:
             continue
         if x + w <= 0.0 or y + h <= 0.0 or x >= canvas_w or y >= canvas_h:
             continue
@@ -597,9 +598,11 @@ def evaluate_rendered_text_contrast(
             "segment": worst_seg_idx,
             "segments": n_segs,
         }
-        if worst_contrast < 2.2:
+        if worst_contrast < (3.0 if v2 else 2.2):
             blocking_hits.append({"code": "low-contrast-text", **hit})
-        elif worst_contrast < 3.0 and font_size >= 20.0:
+        elif (v2 and worst_contrast < 4.5 and font_size < 28.0) or (
+            not v2 and worst_contrast < 3.0 and font_size >= 20.0
+        ):
             warning_hits.append({"code": "borderline-contrast-text", **hit})
 
     return blocking_hits, warning_hits
@@ -846,6 +849,7 @@ def capture_html_slides(
 
                 page.evaluate(
                     """async (targetIdx) => {
+                        __ACTIVATE_CANVAS__
                         if (document.fonts && document.fonts.ready) {
                             await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
                         }
@@ -881,13 +885,16 @@ def capture_html_slides(
                             new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
                             new Promise(r => setTimeout(r, 500)),
                         ]);
-                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
+                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS).replace(
+                        "__ACTIVATE_CANVAS__", getattr(_load_runtime_utils(), "ACTIVATE_CANVAS_JS", "")
+                    ),
                     idx,
                 )
 
                 metrics = page.evaluate(
                     """([idx, total]) => {
                         const docEl = document.documentElement;
+                        const v2 = document.body.dataset.contract === '2';
                         const imgs = Array.from(document.images || []).map(img => ({
                             src: img.getAttribute('src'),
                             complete: img.complete,
@@ -896,41 +903,6 @@ def capture_html_slides(
                         }));
                         const svgs = Array.from(document.querySelectorAll('svg')).length;
                         const activeSlide = (__RESOLVE_SLIDE__)(idx);
-                        const headerSelectors = [
-                            'header', '.slide-header', '.deck-header', '.topbar', '.brand-lockup', '.header'
-                        ];
-                        let headerRect = null;
-                        for (const sel of headerSelectors) {
-                            const el = (activeSlide || document).querySelector(sel);
-                            if (el) {
-                                const r = el.getBoundingClientRect();
-                                if (r.width > 0 && r.height > 0) {
-                                    headerRect = {
-                                        selector: sel,
-                                        x: Math.round(r.x),
-                                        y: Math.round(r.y),
-                                        w: Math.round(r.width),
-                                        h: Math.round(r.height)
-                                    };
-                                    break;
-                                }
-                            }
-                        }
-                        const counterRegex = new RegExp(`^0?${idx}\\\\s*\\\\/\\\\s*0?${total}$`);
-                        const pageNumEl = Array.from((activeSlide || document).querySelectorAll('*')).find(
-                            el => el.children.length === 0 && counterRegex.test((el.textContent || '').trim())
-                        );
-                        const pageNumRect = pageNumEl ? (() => {
-                            const r = pageNumEl.getBoundingClientRect();
-                            return {
-                                text: pageNumEl.textContent.trim(),
-                                x: Math.round(r.x),
-                                y: Math.round(r.y),
-                                w: Math.round(r.width),
-                                h: Math.round(r.height)
-                            };
-                        })() : null;
-
                         const maxBorderRadius = (s) => Math.max(
                             parseFloat(s.borderTopLeftRadius || '0') || 0,
                             parseFloat(s.borderTopRightRadius || '0') || 0,
@@ -1265,6 +1237,63 @@ def capture_html_slides(
                             }
                             return { left, top, right, bottom };
                         };
+                        const origin = rootNode.getBoundingClientRect();
+                        const sx = origin.width ? rootNode.offsetWidth / origin.width : 1;
+                        const sy = origin.height ? rootNode.offsetHeight / origin.height : 1;
+                        const slideRect = r => ({
+                            x: (r.left - origin.left) * sx, y: (r.top - origin.top) * sy,
+                            w: r.width * sx, h: r.height * sy,
+                        });
+                        const visible = el => {
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0 || getEffectiveVisibility(el) <= 0) return false;
+                            const clip = getClipBounds(el);
+                            return Math.min(r.right, clip.right) > Math.max(r.left, clip.left)
+                                && Math.min(r.bottom, clip.bottom) > Math.max(r.top, clip.top);
+                        };
+                        const roleElements = Array.from(rootNode.querySelectorAll('[data-oil-owned="chrome"], [data-role]'), el => {
+                            const cs = getComputedStyle(el);
+                            const parent = el.offsetParent;
+                            return {
+                                role: el.dataset.role || null, oid: el.dataset.oid || null,
+                                owned: el.dataset.oilOwned || null, visible: visible(el),
+                                text: (el.innerText || el.textContent || '').trim(),
+                                src: el.getAttribute('src'), format: el.dataset.format || null,
+                                rect: slideRect(el.getBoundingClientRect()), textAlign: cs.textAlign,
+                                position: cs.position, left: cs.left, top: cs.top, right: cs.right,
+                                offsetParent: parent ? {
+                                    isSlide: parent === rootNode, tag: parent.localName,
+                                    oid: parent.dataset.oid || null, className: parent.getAttribute('class'),
+                                    rect: slideRect(parent.getBoundingClientRect()),
+                                } : null,
+                            };
+                        });
+                        let headerRect = null;
+                        for (const selector of ['header', '.slide-header', '.deck-header', '.topbar', '.brand-lockup', '.header']) {
+                            for (const el of rootNode.querySelectorAll(selector)) {
+                                let r = el.getBoundingClientRect();
+                                if (!r.height || !r.width) {
+                                    const boxes = Array.from(el.querySelectorAll('*')).filter(visible)
+                                        .map(child => child.getBoundingClientRect());
+                                    if (!boxes.length) continue;
+                                    const x = Math.min(...boxes.map(b => b.left));
+                                    const y = Math.min(...boxes.map(b => b.top));
+                                    r = new DOMRect(x, y, Math.max(...boxes.map(b => b.right)) - x,
+                                        Math.max(...boxes.map(b => b.bottom)) - y);
+                                } else if (!visible(el)) continue;
+                                headerRect = { selector, ...slideRect(r) };
+                                break;
+                            }
+                            if (headerRect) break;
+                        }
+                        // Observe the actual value first, including wrong totals and custom formats.
+                        const pageNumEl = Array.from(rootNode.querySelectorAll('[data-role="page-num"]')).find(visible)
+                            || Array.from(rootNode.querySelectorAll('*')).find(el => !el.children.length &&
+                                /^\\d+\\s*\\/\\s*\\d+$/.test((el.textContent || '').trim()) && visible(el));
+                        const pageNumRect = pageNumEl ? {
+                            text: pageNumEl.textContent.trim(), ...slideRect(pageNumEl.getBoundingClientRect()),
+                        } : null;
+
                         const slideAreaPx = Math.max(1, window.innerWidth * window.innerHeight);
                         const domOrderMap = new Map();
                         const cardIdByEl = new Map();
@@ -1315,6 +1344,31 @@ def capture_html_slides(
                             });
                         });
 
+                        // Inspect the painted layers underneath each line. A solid card
+                        // isolates its text even when the slide itself is photographic.
+                        // Hit-testing normally omits pointer-events:none photo layers.
+                        const probeStyle = document.createElement('style');
+                        probeStyle.textContent = 'body * { pointer-events: auto !important; }';
+                        if (v2) document.head.appendChild(probeStyle);
+                        const contrastSkip = (el, line) => {
+                            const y = (line.top + line.bottom) / 2;
+                            for (const f of [0.05, 0.5, 0.95]) {
+                                const x = line.left + f * (line.right - line.left);
+                                const stack = document.elementsFromPoint(x, y);
+                                const start = stack.indexOf(el);
+                                if (start < 0) return 'unknown_backdrop';
+                                for (const layer of stack.slice(start)) {
+                                    const cs = getComputedStyle(layer);
+                                    if (cs.backgroundImage !== 'none' || layer.matches('img, video, canvas, svg, svg *')) {
+                                        return 'image_or_gradient';
+                                    }
+                                    if (cs.mixBlendMode !== 'normal' || cs.backdropFilter !== 'none') return 'mixed_backdrop';
+                                    const bg = parseCssRgba(cs.backgroundColor);
+                                    if (bg && bg[3] === 1 && getEffectiveVisibility(layer) === 1) break;
+                                }
+                            }
+                            return null;
+                        };
                         const visibleTextBoxes = [];
                         const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT);
                         let tNode = walker.nextNode();
@@ -1331,7 +1385,7 @@ def capture_html_slides(
                                     const textFill = parseCssRgba(cs.webkitTextFillColor);
                                     const isClipText = bgClip === 'text' || (textFill && textFill[3] < 0.15);
                                     const effAlpha = col ? Math.max(0, Math.min(1, col[3] * effOp)) : 0;
-                                    if (effAlpha >= 0.30 && fs >= 12 && !isClipText) {
+                                    if (!isClipText && (v2 ? effAlpha > 0 && fs > 0 : effAlpha >= 0.30 && fs >= 12)) {
                                         const clipBounds = getClipBounds(el);
                                         const range = document.createRange();
                                         range.selectNodeContents(tNode);
@@ -1390,6 +1444,7 @@ def capture_html_slides(
                                                 y: Math.round(lr.top * 10) / 10,
                                                 w: Math.round(lw * 10) / 10,
                                                 h: Math.round(lh * 10) / 10,
+                                                contrastSkip: v2 ? contrastSkip(el, lr) : null,
                                                 colorRgb: [col[0], col[1], col[2]],
                                                 alpha: Math.round(effAlpha * 1000) / 1000,
                                                 fontSize: Math.round(fs * 10) / 10,
@@ -1406,6 +1461,7 @@ def capture_html_slides(
                             tNode = walker.nextNode();
                         }
 
+                        probeStyle.remove();
                         const expensiveSvgFilters = [];
                         const seenSvgFilters = new Set();
                         const canonicalSvgPrim = {
@@ -1579,6 +1635,8 @@ def capture_html_slides(
                             mediaSlotCount,
                             emptyMediaSlotCount,
                             svgCount: svgs,
+                            contract: v2 ? 2 : 1,
+                            roleElements,
                             headerRect,
                             pageNumRect,
                         };
@@ -1891,7 +1949,12 @@ def capture_html_slides(
             vis_text_boxes,
             canvas_w=width,
             canvas_h=height,
+            contract=m.get("contract", 1),
         )
+        item["contrast_skipped"] = [
+            {"id": box["id"], "reason": box["contrastSkip"]}
+            for box in vis_text_boxes if box.get("contrastSkip") and not box.get("isSlotPlaceholder")
+        ]
         item["contrast_issues"] = contrast_blocks
         item["contrast_warnings"] = contrast_warns
         for hit in contrast_blocks:
@@ -3245,6 +3308,9 @@ def _verification_facts(report: dict[str, Any], *, no_render: bool) -> dict[str,
     skipped = []
     degraded = []
     if html is not None:
+        for entry in html["slides"]:
+            if entry.get("contrast_skipped"):
+                skipped.append({"check": "text_contrast", "slide": entry["slide"], "items": entry["contrast_skipped"]})
         missing = [s["slide"] for s in html["slides"] if "background" not in s.get("fidelity", {})]
         if missing:
             skipped.append({"check": "reference_comparison", "reason": "missing_reference", "slides": missing})

@@ -20,36 +20,34 @@ class DesignBaselineContractTests(unittest.TestCase):
             self.assertEqual(len(lines), 1, f"{filename} must be a single paragraph without blank lines")
             self.assertEqual(stripped, lines[0].strip())
 
-    def test_zh_baseline_cross_repo_anchors_preserved(self) -> None:
-        text = (REFS_DIR / "design-baseline.txt").read_text(encoding="utf-8").strip()
-        self.assertEqual(
-            text[:20],
-            "设计要求：以顶级独立设计工作室的水准设计",
-            "First 20 chars anchor used by oil-art-ppt deduplication must remain exact",
-        )
-        self.assertIn(
-            "带本套画法自带的颗粒、纸纹或笔触质感，",
-            text,
-            "Flat-style texture replacement anchor must remain exact",
-        )
-        self.assertIn(
-            "只带贴着地面的柔和投影，",
-            text,
-            "Flat-style shadow replacement anchor must remain exact",
-        )
-        self.assertNotIn(
-            "（照片、插画或立体物件按本套风格）",
-            text,
-            "Ambiguous 3-way medium parenthetical must be removed",
-        )
+    def test_three_positive_sentences_with_shared_visual_direction(self) -> None:
+        for filename, stop, anchors in [
+            ("design-baseline.txt", "。", ("当代独立设计工作室", "中粗", "常规", "后排", "左上品牌标", "右下页码")),
+            ("design-baseline-en.txt", ".", ("contemporary independent design studio", "medium-bold", "regular",
+                                              "back row", "top left", "bottom right")),
+        ]:
+            text = (REFS_DIR / filename).read_text(encoding="utf-8").strip()
+            with self.subTest(filename=filename):
+                self.assertEqual(text.count(stop), 3)
+                for anchor in (*anchors, "40–60%", "5%"):
+                    self.assertIn(anchor, text)
+                for obsolete in ("15%–25%", "15–25%", "不要", "scale down", "ground contact shadow"):
+                    self.assertNotIn(obsolete, text)
 
-    def test_en_baseline_flat_style_anchors_preserved(self) -> None:
-        text = (REFS_DIR / "design-baseline-en.txt").read_text(encoding="utf-8").strip()
-        self.assertIn(
-            "with the grain, paper texture, or brushwork native to this deck's art style",
-            text,
-        )
-        self.assertIn("with soft ground contact shadow only", text)
+    def test_consistent_color_routes_and_type_scale(self) -> None:
+        art = (REFS_DIR / "art-directions.md").read_text(encoding="utf-8")
+        for direction in ("同色系层叠", "双色对撞", "材质原色", "全彩叙事", "黑白加一色",
+                          "现代编辑风", "建筑材质风", "暖纸人文风", "数据信息图风"):
+            self.assertIn(f"| {direction} |", art)
+        self.assertIn("禁选「黑白加一色」", art)
+        self.assertIn("三个配色原型必须互不相同", art)
+        for filename in ("prompt-compiler.md", "restore-and-pptx.md"):
+            text = (REFS_DIR / filename).read_text(encoding="utf-8")
+            for token in ("design_contract", "theme.chrome", 'data-role="page-num"', "22/28/40/60/88/132",
+                          "600–700", "500–600", "ink_muted", "7:1"):
+                self.assertIn(token, text)
+            for obsolete in ("15%–25%", "300–500", "60/30/10"):
+                self.assertNotIn(obsolete, text)
 
     def test_prompt_compiler_and_art_directions_anchors(self) -> None:
         zh_baseline = (REFS_DIR / "design-baseline.txt").read_text(encoding="utf-8").strip()
