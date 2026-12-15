@@ -157,7 +157,10 @@ def _matches(row, n, total):
     fmt = row.get("format")
     if fmt is not None:
         try:
-            return _page_text(fmt, n, total).strip() == text and _page_text(fmt, n+1, total).strip() != text
+            # innerText collapses whitespace in the shell's nowrap counters, including decimal padding.
+            def rendered(value):
+                return re.sub(r"[ \t\r\n\f]+", " ", value.strip())
+            return rendered(_page_text(fmt, n, total)) == rendered(text) != rendered(_page_text(fmt, n+1, total))
         except ValueError:
             return False
     match = re.fullmatch(r"(\d+)(?:\s*/\s*(\d+))?", text)

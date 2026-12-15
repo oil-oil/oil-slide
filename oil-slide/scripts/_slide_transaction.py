@@ -13,6 +13,7 @@ import sys
 from uuid import uuid4
 
 _STAGE = re.compile(r"\.order-[0-9a-f]{32}")
+_OWNER = ".oil-slide-transaction"
 _TARGET = re.compile(
     r"web/(?:index\.html|theme\.json|slides/[^/]+\.(?:html?|json))|notes/speaker-notes\.md|"
     r"assets/reference/(?:(?:_archive/[0-9a-f]{32}/)?s\d+|deck-\d+[x×]\d+)\.png", re.I)
@@ -115,6 +116,9 @@ def _stages(root):
 def locked(root):
     with _lock(root):
         for stage in _stages(root):
+            # Workspace scans can encounter unrelated directories with the same naming pattern.
+            if not safe(stage, _OWNER).is_file() and not safe(stage, "journal.json").is_file():
+                continue
             _rollback(stage)
             shutil.rmtree(stage)
         yield
@@ -138,6 +142,7 @@ def candidate(root):
     stage = root / (".order-" + uuid4().hex)
     stage.mkdir(mode=0o700)
     try:
+        (stage / _OWNER).touch(exist_ok=False)
         yield stage
     finally:
         # If restoration itself fails, preserve the journal for the next reader.

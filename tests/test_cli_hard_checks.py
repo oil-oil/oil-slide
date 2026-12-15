@@ -244,6 +244,11 @@ class CliTest(unittest.TestCase):
         self.index.write_text(self.index.read_text().replace(">0101<", ">1<"))
         self.assertEqual(self.check(code=1)["html"]["chrome_issues"][0]["code"], "PAGE_NUMBER_MISMATCH")
 
+    def test_space_padded_page_format(self):
+        cfg = {"contract":2, "chrome":{"page":{"format":"{n:2} / {N:2}", "x":1720, "y":980}}}
+        deck_shell.compose_deck_file([{"html":"<p>First</p>"}], self.index, cfg)
+        self.assertEqual(self.check()["html"]["chrome_frames"][0]["counters"][0]["text"], "1 / 1")
+
     def test_hidden_ancestor_raster(self):
         Image.new("RGB", (200, 100), "navy").save(self.web/"shot.png")
         for state, code in (("hidden", 0), ("visible", 1)):

@@ -96,6 +96,17 @@ manage_slides.manage(Path.cwd(), {layer!r}, "delete", [1])
         self.assertEqual((self.deck/res["archived"][0]).read_bytes(), original[Path("assets/reference/s2.png")])
         self.assertEqual(list(self.deck.glob(".order-*")), [])
 
+    def test_recovery_preserves_unrelated_directory_and_cleans_owned_stage(self):
+        foreign = self.deck / (".order-" + "d"*32)
+        foreign.mkdir()
+        (foreign/"keep.txt").write_text("unrelated")
+        with patch.object(txn.shutil, "rmtree", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            with txn.candidate(self.deck) as stage:
+                (stage/"scratch").touch()
+        txn.recover(self.deck)
+        self.assertFalse(stage.exists())
+        self.assertEqual((foreign/"keep.txt").read_text(), "unrelated")
+
     def test_untrusted_journal_fails_closed(self):
         path = self.deck/(".order-"+"a"*32)
         path.mkdir()
