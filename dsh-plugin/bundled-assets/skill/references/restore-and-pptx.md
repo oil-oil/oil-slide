@@ -158,7 +158,7 @@
 <python> scripts/manage_slides.py --deck . --layer draft --action reorder --order 3,1,2 --json
 ```
 
-`draft` 只处理设计稿，删除页归档到 `assets/reference/_archive/`，刷新总览。`slides` 更新分片、备注和索引。检查 `page_numbers.projected` 的绑定数量，逐条核对 `unbound` 中疑似手写页码，清理 `orphaned_rules` 所计的失效选择器。两层各自独立，如需同序对照，分别调整并重新量测。完成后全量核验，再按需导出。
+`draft` 只处理设计稿，删除页归档到 `assets/reference/_archive/`，刷新总览。`slides` 更新分片、备注和索引。检查 `page_numbers.projected` 的绑定数量，逐条核对 `unbound` 中疑似手写页码，清理 `orphaned_rules` 所计的失效选择器（含往次遗留的 `[data-slide="-1"]`，按选择器出现次数统计）。两层各自独立，如需同序对照，分别调整并重新量测。完成后全量核验，再按需导出。
 
 ## 四、快速 HTML 核验 → 按需通用原生 PPTX（`html_to_pptx.py` + `verify_deck.py`）
 

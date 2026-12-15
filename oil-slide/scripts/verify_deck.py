@@ -1247,6 +1247,11 @@ def capture_html_slides(
                             w: r.width * sx, h: r.height * sy,
                         });
                         const visible = el => {
+                            if (typeof el.checkVisibility === 'function' &&
+                                !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return false;
+                            for (let node = el.parentElement; node && node !== rootNode.parentElement; node = node.parentElement) {
+                                if (getComputedStyle(node).contentVisibility === 'hidden') return false;
+                            }
                             const r = el.getBoundingClientRect();
                             if (r.width <= 0 || r.height <= 0 || getEffectiveVisibility(el) <= 0) return false;
                             const clip = getClipBounds(el);
@@ -3378,6 +3383,9 @@ def main() -> int:
     parser.add_argument("--no-render", action="store_true", help="Skip PPTX-to-PNG visual rendering (audit only)")
     parser.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
     args = parser.parse_args()
+    if args.html:
+        from _slide_transaction import recover_web
+        recover_web(args.html)
 
     if args.spec is not None and not args.spec.is_file():
         return _not_run(f"Error: spec file not found: {args.spec}", args.json)

@@ -52,7 +52,7 @@ export async function syncBundledAssets(options = {}) {
   const skillSrc = join(repoRoot, "oil-slide");
   const brandSrc = join(pluginRoot, "assets");
 
-  for (const file of ["SKILL.md", "scripts/manage_slides.py", "scripts/_chrome_checks.py"]) {
+  for (const file of ["SKILL.md", "scripts/manage_slides.py", "scripts/_chrome_checks.py", "scripts/_slide_transaction.py"]) {
     await assertExists(join(skillSrc, file), `oil-slide/${file}`);
   }
   for (const file of BRAND_FILES) {

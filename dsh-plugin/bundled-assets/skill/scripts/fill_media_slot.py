@@ -99,12 +99,15 @@ class SlotRecord:
 def resolve_deck_paths(deck_or_html: str | Path) -> tuple[Path, Path]:
     """Resolve (deck_dir, html_path) from either a deck directory or an HTML file."""
     target = Path(deck_or_html).expanduser().resolve()
+    from _slide_transaction import recover, recover_web
     if target.is_dir():
+        recover(target)
         candidates = [target / "web" / "index.html", target / "index.html"]
         for cand in candidates:
             if cand.is_file():
                 return target, cand
         raise SlotError(f"Could not find web/index.html or index.html in {target}", 404)
+    recover_web(target)
     if target.is_file():
         deck_dir = target.parent.parent if target.parent.name == "web" else target.parent
         return deck_dir, target

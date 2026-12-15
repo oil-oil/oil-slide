@@ -1,11 +1,12 @@
-import { mkdir, readdir, realpath, rename, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 
 import type { ResolvedPluginAssets } from "./assets.ts";
 import { CliFailure, runCli } from "./cli.ts";
 import { assertAbsoluteWorkspace, resolveConfinedWorkspacePath } from "./decks.ts";
+import { recoverDeckIfNeeded } from "./deckAccess.ts";
 import { resolveBestPython } from "./doctor.ts";
 import type { CompileDeckPptxResult } from "../shared/types.ts";
 
@@ -24,6 +25,28 @@ const assembly = z.looseObject({
   canvas: z.object({ width: z.int().positive(), height: z.int().positive(), ratio: z.string() }),
 });
 
+// Only a successful assembly in this process can vouch for a fragment deck.
+// Eviction and restart are safe misses. No extra state files in user projects.
+const assemblies = new Map<string, { source: string; index: string }>();
+const digest = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
+
+async function sourceSnapshot(deck: string) {
+  const slides = await resolveConfinedWorkspacePath(deck, "web/slides");
+  if (!(await statIfPresent(slides))) return null;
+  const names = (await readdir(slides)).filter(name => !name.startsWith(".") &&
+    name.toLowerCase() !== "index.html" && /\.(html?|json)$/i.test(name)).sort();
+  if (!names.length) throw new Error("web/slides contains no fragments. Refusing to use an old index.");
+  const theme = await resolveConfinedWorkspacePath(deck, "web/theme.json");
+  const themeHash = await statIfPresent(theme) ? await digest(theme) : null;
+  const hash = createHash("sha256").update(JSON.stringify(["theme", themeHash]));
+  for (const name of names) {
+    const file = await resolveConfinedWorkspacePath(deck, join("web", "slides", name));
+    // The shell uses mtime to break ties between aliases for the same page.
+    hash.update(JSON.stringify([name, (await stat(file)).mtimeMs, await digest(file)]));
+  }
+  return { source: hash.digest("hex"), slides, theme: themeHash === null ? null : theme };
+}
+
 export async function maybeRebuildIndexFromSlides(options: {
   pythonBin: string | (() => Promise<string | null>);
   scriptsDir: string;
@@ -37,37 +60,38 @@ export async function maybeRebuildIndexFromSlides(options: {
   const root = await realpath(options.workspaceRoot ?? options.deckAbs);
   const deck = await realpath(options.deckAbs);
   if (deck !== root && !deck.startsWith(`${root}${sep}`)) throw new Error("Deck path escapes workspace");
+  const prior = assemblies.get(deck);
+  assemblies.delete(deck); // Any failure, including a forced retry, invalidates the old proof.
+  await recoverDeckIfNeeded(deck);
   const html = await resolveConfinedWorkspacePath(deck, "web/index.html");
-  const slides = await resolveConfinedWorkspacePath(deck, "web/slides");
-  const theme = await resolveConfinedWorkspacePath(deck, "web/theme.json");
-  const dir = await statIfPresent(slides);
-  if (!dir) {
+  const current = await sourceSnapshot(deck);
+  if (!current) {
     if (options.force) throw new Error("Missing web/slides directory");
     return null; // Standalone HTML deck.
   }
-  const names = (await readdir(slides)).filter((name) =>
-    !name.startsWith(".") && name.toLowerCase() !== "index.html" && /\.(html?|json)$/i.test(name));
-  if (!names.length) throw new Error("web/slides contains no fragments. Refusing to use an old index.");
-  const themeInfo = await statIfPresent(theme);
-  let newest = Math.max(dir.mtimeMs, themeInfo?.mtimeMs ?? 0);
-  for (const name of names) {
-    const file = await resolveConfinedWorkspacePath(deck, join("web", "slides", name));
-    newest = Math.max(newest, (await stat(file)).mtimeMs);
+  if (!options.force && prior?.source === current.source && (await statIfPresent(html))?.isFile()
+      && prior.index === await digest(html)) {
+    assemblies.set(deck, prior);
+    return null;
   }
-  const index = await statIfPresent(html);
-  if (!options.force && index?.size && newest <= index.mtimeMs) return null;
   const bin = typeof options.pythonBin === "function" ? await options.pythonBin() : options.pythonBin;
   if (!bin) throw new Error("Python 3.10+ required to rebuild web/index.html");
   const candidate = join(dirname(html), `.deck-${randomUUID()}.html`);
   try {
-    const args = ["--slides-dir", slides, "--out", candidate];
-    if (themeInfo) args.push("--theme", theme);
+    const args = ["--slides-dir", current.slides, "--out", candidate];
+    if (current.theme) args.push("--theme", current.theme);
     const { result, exitCode } = await runCli(bin, join(options.scriptsDir, "deck_shell.py"), args, deck,
       { signal: options.signal });
     const data = assembly.parse(result);
     if (data.bytes !== (await stat(candidate)).size) throw new Error("Incomplete HTML candidate");
+    const index = await digest(candidate);
+    if ((await sourceSnapshot(deck))?.source !== current.source) {
+      throw new Error("Slide sources changed during assembly. Retry before consuming the deck.");
+    }
     options.signal?.throwIfAborted();
     await rename(candidate, html);
+    assemblies.set(deck, { source: current.source, index });
+    if (assemblies.size > 128) assemblies.delete(assemblies.keys().next().value!);
     return { ...data, exitCode, out: html };
   } finally {
     await rm(candidate, { force: true });

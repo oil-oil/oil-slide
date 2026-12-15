@@ -90,8 +90,12 @@ describe("DSH tool argument and process contracts", () => {
     await utimes(index, 1, 1);
     await expect(exec("assemble")).resolves.toMatchObject({ ok: false, code: "INVALID_THEME", path: "theme.chrome.logo.height" });
     await expect(exec("verify")).resolves.toMatchObject({ ok: false, verdict: "not_run", error: expect.stringContaining("theme.chrome.logo.height") });
-    await expect(service.getDeckHtmlPreview(req)).rejects.toThrow(/theme.chrome.logo.height/);
-    await expect(service.getStandaloneDeckHtml(req)).rejects.toThrow(/theme.chrome.logo.height/);
+    await expect(service.getDeckHtmlPreview(req)).resolves.toMatchObject({
+      found: false, html: "", slideCount: 0, error: expect.stringContaining("theme.chrome.logo.height"),
+    });
+    await expect(service.getStandaloneDeckHtml(req)).resolves.toMatchObject({
+      found: false, html: "", slideCount: 0, error: expect.stringContaining("theme.chrome.logo.height"),
+    });
     await expect(service.compileDeckPptx(req)).resolves.toMatchObject({ ok: false, error: expect.stringContaining("theme.chrome.logo.height") });
     expect(await readFile(index, "utf8")).toBe("old index");
     expect(await readdir(web)).toEqual(expect.arrayContaining(["index.html", "theme.json", "slides"]));
@@ -116,7 +120,9 @@ describe("DSH tool argument and process contracts", () => {
       html: { issues: [], chrome_issues: [] }, soft_issues: ["Compare background"] });
     await expect(exec("verify")).resolves.toMatchObject({ ok: false, verdict: "pass", exitCode: 1, delivery_ok: true });
     await fixture({ ok: true, verdict: "pass" });
-    await expect(exec("verify")).resolves.toMatchObject({ ok: false, verdict: "not_run", exitCode: 1 });
+    await expect(exec("verify")).resolves.toMatchObject({
+    ok: false, verdict: "not_run", structural_ok: false, verification_ok: false, delivery_ok: false, exitCode: 1,
+  });
   }, 15000);
 
   it("rejects truncation, timeout, cancellation and nonzero exits even with plausible JSON", async () => {
@@ -178,12 +184,16 @@ it("serializes preview and edits by deck, releases failures and skips cancelled 
   const { withDeckAccess } = await import("../src/host/deckAccess.ts");
   const events: string[] = [];
   let unlock!: () => void;
+  let ready!: () => void;
+  const started = new Promise<void>(resolve => { ready = resolve; });
   const barrier = new Promise<void>(resolve => { unlock = resolve; });
   const first = withDeckAccess(dir, signal, async () => {
     events.push("preview");
+    ready();
     await barrier;
     throw new Error("assembly failure");
   });
+  await started;
   const abort = new AbortController();
   const cancelled = withDeckAccess(dir, abort.signal, async () => events.push("cancelled"));
   const next = withDeckAccess(dir, signal, async () => events.push("edit"));
@@ -211,4 +221,55 @@ it("refreshes late local images without rewriting the deck and ignores linked sc
   await symlink(web, join(alias, "web"));
   await symlink(web, join(alias, "reference"));
   expect((await scanWorkspaceDecks(dir)).map(deck => deck.relPath)).toEqual(["."]);
+}, 15000);
+
+it("invalidates a successful build on theme deletion, backdated source edits and failed retries", async () => {
+  const { utimes } = await import("node:fs/promises");
+  const req = { deckRelPath: "." };
+  const theme = join(web, "theme.json");
+  const index = join(web, "index.html");
+  await writeFile(theme, '{"contract":2,"ratio":"3:4"}');
+  await expect(exec("assemble")).resolves.toMatchObject({ ok: true, canvas: { height: 1440 } });
+  await rm(theme);
+  expect((await service.getDeckHtmlPreview(req)).html).toContain('data-canvas="1920x1080"');
+  expect((await service.getStandaloneDeckHtml(req)).html).toContain('data-canvas="1920x1080"');
+  const slide = join(web, "slides/s01.html");
+  await utimes(slide, 100, 100);
+  await exec("assemble");
+  await writeFile(slide, (await readFile(slide, "utf8")).replace("Cover", "Title"));
+  await utimes(slide, 100, 100);
+  expect((await service.getDeckHtmlPreview(req)).html).toContain("<p>Title</p>");
+  await writeFile(index, "unverified replacement");
+  expect((await service.getStandaloneDeckHtml(req)).html).toContain("<p>Title</p>");
+  const current = await readFile(index, "utf8");
+  await writeFile(theme, '{"contract":2,"bad":1}');
+  await utimes(theme, 100, 100);
+  await expect(exec("assemble")).resolves.toMatchObject({ ok: false, path: "theme.bad", exitCode: 1 });
+  await expect(service.getDeckHtmlPreview(req)).resolves.toMatchObject({
+      found: false, html: "", slideCount: 0, error: expect.stringContaining("theme.bad"),
+    });
+  await expect(service.getStandaloneDeckHtml(req)).resolves.toMatchObject({
+      found: false, html: "", slideCount: 0, error: expect.stringContaining("theme.bad"),
+    });
+  await expect(exec("verify")).resolves.toMatchObject({
+    ok: false, verdict: "not_run", structural_ok: false, verification_ok: false, delivery_ok: false, exitCode: 1,
+  });
+  await expect(exec("compile_pptx")).resolves.toMatchObject({ ok: false, exitCode: 1, error: expect.stringContaining("theme.bad") });
+  expect(await readFile(index, "utf8")).toEqual(current);
+  expect(await readdir(dir)).not.toContain("dist");
+  await rm(theme);
+  await rm(join(web, "slides"), { recursive: true });
+  await writeFile(index, '<section class="slide">Standalone</section>');
+  expect((await service.getDeckHtmlPreview(req)).html).toContain("Standalone");
+}, 20000);
+
+it("drops a matching fingerprint after a failed forced rebuild", async () => {
+  await exec("assemble");
+  Object.assign(service.assets, { scriptsDir });
+  await writeFile(join(scriptsDir, "deck_shell.py"), 'print(\'{"ok":false,"error":"failed rebuild"}\')\nraise SystemExit(1)');
+  await expect(exec("assemble")).resolves.toMatchObject({ ok: false, exitCode: 1 });
+  await expect(service.getDeckHtmlPreview({ deckRelPath:"." })).resolves.toMatchObject({
+      found: false, html: "", slideCount: 0, error: expect.stringContaining("failed rebuild"),
+    });
+  await expect(exec("verify")).resolves.toMatchObject({ ok:false, verdict:"not_run", error:expect.stringContaining("failed rebuild") });
 }, 15000);

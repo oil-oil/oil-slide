@@ -64,7 +64,9 @@ function measureRaster(img) {
     rasters.push({oid:img.dataset.oid || null, logo, scale, natural:[nw, nh], rendered:[w, h],
         src:src.startsWith('data:') ? src.split(',')[0] : (img.getAttribute('src') || src).slice(0,512)});
 }
-const bound = roleElements.filter(r => r.role === 'page-num' && r.visible);
+const knownSelector = '.page-num,.slide-counter,.page-number';
+const bound = [];
+const boundSelector = '[data-role="page-num"]';
 for (const el of rootNode.querySelectorAll('*')) {
     if (!(el instanceof HTMLElement) || !visible(el)) continue;
     if (el instanceof HTMLImageElement) measureRaster(el);
@@ -76,12 +78,17 @@ for (const el of rootNode.querySelectorAll('*')) {
     if (el.matches('img:not([data-role])') && !el.closest(chromeSelector) &&
         rect.h <= rootNode.offsetHeight*.25 && (cy <= .25 || cy >= .85))
         images.push({src:el.getAttribute('src'), rect});
-    if (!bound.length && !el.children.length && !el.closest('[data-role]')) {
+    // Read one complete visible counter, even when its numerator and denominator
+    // have their own typography. Never treat a child as a second counter.
+    const binding = el.matches(boundSelector);
+    const known = el.matches(knownSelector);
+    const corner = (cy <= .16 || cy >= .84) && (cx <= .25 || cx >= .75 || cy >= .9);
+    if (binding && !el.parentElement.closest(boundSelector)) {
+        bound.push({text:el.innerText.trim(), rect, oid:el.dataset.oid || null, format:el.dataset.format});
+    } else if (!el.closest('[data-role]') && !el.parentElement.closest(knownSelector) &&
+               (known || (!el.children.length && corner && rect.h <= rootNode.offsetHeight*.075))) {
         const text = el.innerText.trim();
-        const known = el.matches('.page-num,.slide-counter,.page-number');
-        const corner = (cy <= .16 || cy >= .84) && (cx <= .25 || cx >= .75 || cy >= .9);
-        if ((known && /^\d+(?:\s*\/\s*\d+)?$/.test(text)) ||
-            (corner && rect.h <= rootNode.offsetHeight*.075 && /^\d+\s*\/\s*\d+$/.test(text)))
+        if (known ? /^\d+(?:\s*\/\s*\d+)?$/.test(text) : /^\d+\s*\/\s*\d+$/.test(text))
             legacy.push({text, rect, oid:el.dataset.oid || null});
     }
     const parent = el.offsetParent;
@@ -147,14 +154,14 @@ def _ink(rect, cfg):
 
 def _matches(row, n, total):
     text = row["text"]
-    match = re.fullmatch(r"(\d+)(?:\s*/\s*(\d+))?", text)
-    if match:
-        return int(match[1]) == n and (not match[2] or int(match[2]) == total)
     fmt = row.get("format")
-    try:
-        return bool(fmt and _page_text(fmt, n, total).strip() == text and _page_text(fmt, n+1, total).strip() != text)
-    except ValueError:
-        return False
+    if fmt is not None:
+        try:
+            return _page_text(fmt, n, total).strip() == text and _page_text(fmt, n+1, total).strip() != text
+        except ValueError:
+            return False
+    match = re.fullmatch(r"(\d+)(?:\s*/\s*(\d+))?", text)
+    return bool(match and int(match[1]) == n and (not match[2] or int(match[2]) == total))
 
 
 def audit(html_path, out_dir, frames, total):

@@ -13,9 +13,52 @@ const cleanCss = (css: string) => css
 
 type Element = DefaultTreeAdapterMap["element"];
 
-/** Parse as HTML, including foreign content and character references. Never change the offline player. */
-export function inspectMarkup(raw: string, preview: boolean) {
+type Doc = DefaultTreeAdapterMap["document"];
+type Reference = { value: string };
+type Stylesheet = { href: string; replace: (css: string) => void };
+
+/** Only nodes that fetch images and CSS are resources. Source examples, comments,
+ * arbitrary data attributes and the player's script text must remain literal. */
+export function parseResources(raw: string) {
   const doc = parse(raw);
+  const images: Reference[] = [], styles: Reference[] = [], links: Stylesheet[] = [];
+  const pending = doc.childNodes.filter(tree.isElementNode);
+  while (pending.length) {
+    const node = pending.pop()!;
+    const tag = node.tagName.toLowerCase();
+    for (const attr of node.attrs) {
+      if (attr.name === "style") styles.push(attr);
+      if ((attr.name === "src" && (tag === "img" || tag === "input" &&
+            node.attrs.some(a => a.name === "type" && a.value.toLowerCase() === "image"))) ||
+          (tag === "video" && attr.name === "poster") ||
+          (["image", "feimage"].includes(tag) && attr.name === "href")) images.push(attr);
+    }
+    if (tag === "link" && node.attrs.some(a => a.name === "rel" && /(?:^|\s)stylesheet(?:\s|$)/i.test(a.value))) {
+      const href = node.attrs.find(a => a.name === "href")?.value;
+      const parent = node.parentNode;
+      if (href && parent) links.push({ href, replace(css) {
+        const style = tree.createElement("style", html.NS.HTML, [
+          { name: "data-inlined-href", value: href },
+          ...node.attrs.filter(a => a.name === "media"),
+        ]);
+        tree.insertText(style, css.replace(/<\/style/gi, "\\3c /style"));
+        tree.insertBefore(parent, style, node);
+        tree.detachNode(node);
+      } });
+    }
+    for (const child of node.childNodes) {
+      if (tree.isElementNode(child)) pending.push(child);
+      else if (tag === "style" && tree.isTextNode(child)) styles.push(child);
+    }
+  }
+  return { doc, images, styles, links };
+}
+
+export function inspectMarkup(raw: string, preview: boolean) {
+  return inspectDocument(parse(raw), preview, raw);
+}
+
+export function inspectDocument(doc: Doc, preview: boolean, original?: string) {
   let slideCount = 0;
   const pending: Array<[Element, boolean]> = [];
   const root = doc.childNodes.find(tree.isElementNode);
@@ -58,5 +101,5 @@ export function inspectMarkup(raw: string, preview: boolean) {
       if (tree.isElementNode(child)) pending.push([child, nested || shared || slide]);
     }
   }
-  return { html: preview ? serialize(doc) : raw, slideCount };
+  return { html: preview || original === undefined ? serialize(doc) : original, slideCount };
 }

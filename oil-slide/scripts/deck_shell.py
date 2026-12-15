@@ -50,6 +50,7 @@ def resolve_canvas_dimensions(
 ) -> tuple[int, int, str]:
     """Resolve (canvas_w, canvas_h, ratio_str) from explicit args or theme config (default 16:9 -> 1920x1080)."""
     theme_cfg = theme if isinstance(theme, dict) else {}
+    validate_theme(theme_cfg)
     w = width if width is not None else theme_cfg.get("width")
     h = height if height is not None else theme_cfg.get("height")
     canvas_obj = theme_cfg.get("canvas")
@@ -900,7 +901,6 @@ def assemble_deck_html(
         )
 
     theme_cfg: dict[str, Any] = dict(theme or {})
-    validate_theme(theme_cfg)
     canvas_w, canvas_h, ratio_str = resolve_canvas_dimensions(
         ratio=ratio, width=width, height=height, theme=theme_cfg
     )
@@ -2263,6 +2263,8 @@ def load_slide_sources(slides_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
 
 
 def _load_slides_from_dir(slides_dir: Path) -> list[dict[str, Any]]:
+    from _slide_transaction import recover_web
+    recover_web(slides_dir)
     return [slide for _, slide in load_slide_sources(slides_dir)]
 
 

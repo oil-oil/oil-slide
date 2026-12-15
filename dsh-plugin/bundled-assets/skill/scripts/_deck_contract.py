@@ -342,6 +342,8 @@ def validate_theme(theme: dict) -> None:
                 raise ThemeError(f"{path}.{key}", allowed)
 
     check(theme, "theme", _THEME_KEYS)
+    if isinstance(theme.get("canvas"), dict):
+        check(theme["canvas"], "theme.canvas", {"width", "height", "ratio"})
     chrome = theme.get("chrome", {})
     check(chrome, "theme.chrome", _CHROME_KEYS)
     for role, config in chrome.items():

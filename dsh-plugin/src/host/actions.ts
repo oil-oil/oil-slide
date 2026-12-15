@@ -58,7 +58,9 @@ export async function runDeckAction(
     return {
       ...(err instanceof CliFailure ? err.receipt : {}),
       ok: false, exitCode: err instanceof CliFailure ? err.exitCode : null,
-      ...(action.kind === "verify" ? { verdict: "not_run" } : {}),
+      ...(action.kind === "verify" ? {
+        verdict: "not_run", structural_ok: false, verification_ok: false, delivery_ok: false,
+      } : {}),
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -75,7 +77,9 @@ async function execute(
     runCli(bin, join(assets.scriptsDir, script), args, deck, { signal, timeout: 300_000, maxBuffer: 64 * 1024 ** 2 });
 
   if (action.kind === "manage") {
-    // The CLI validates the entire scope before touching any file, including the index.
+    // Never assemble before scope validation. The deck queue recovers any
+    // interrupted edit first, and retains ownership until the process exits.
+    signal?.throwIfAborted();
     const args = ["--deck", deck, "--layer", action.layer, "--action", action.action];
     if (action.slides !== undefined) args.push("--slides", ...action.slides.map(String));
     if (action.order !== undefined) args.push("--order", ...action.order.map(String));

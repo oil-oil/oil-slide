@@ -5910,6 +5910,22 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				]
 			});
 		}
+		const owners = /* @__PURE__ */ new WeakMap();
+		/** React cleanup can precede resolution of requestFullscreen(), even on unmount. */
+		function claimFullscreen(el) {
+			const doc = el.ownerDocument;
+			const owner = Symbol();
+			owners.set(el, owner);
+			const exitIfReleased = () => {
+				if (!owners.has(el) && doc.fullscreenElement === el) doc.exitFullscreen().catch(() => {});
+			};
+			if (typeof el.requestFullscreen === "function" && !doc.fullscreenElement) el.requestFullscreen().then(exitIfReleased).catch(() => {});
+			return () => {
+				if (owners.get(el) !== owner) return;
+				owners.delete(el);
+				exitIfReleased();
+			};
+		}
 		const PREVIEW_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">`;
 		const sizes = {
 			"16:9": [1920, 1080],
@@ -6385,13 +6401,13 @@ html, body {
 				setActiveIdx(Math.min(Math.max(next, 0), slideCount - 1));
 			}, [slideCount]);
 			(0, react.useEffect)(() => {
-				if (!isFullscreen) {
-					nativeFsEnteredRef.current = false;
-					if (document.fullscreenElement && document.fullscreenElement === stageRef.current) document.exitFullscreen().catch(() => {});
-					return;
-				}
+				nativeFsEnteredRef.current = false;
+				const stage = stageRef.current;
+				if (stage && isFullscreen) return claimFullscreen(stage);
+			}, [isFullscreen]);
+			(0, react.useEffect)(() => {
+				if (!isFullscreen) return;
 				const el = stageRef.current;
-				if (el && typeof el.requestFullscreen === "function" && !document.fullscreenElement) el.requestFullscreen().catch(() => {});
 				const onFsChange = () => {
 					if (!document.fullscreenElement) {
 						if (nativeFsEnteredRef.current) {

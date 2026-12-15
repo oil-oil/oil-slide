@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, ExitStack
 import json
 from pathlib import Path
 import re
 import shutil
 import sys
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import deck_shell
+from _slide_transaction import candidate, interruptible, locked, publish, safe
 from _deck_contract import _LocatedParser, _page_text, PAGE_FORMAT, project_fragment
 
 
@@ -39,61 +38,10 @@ def _scope(action, slides, order, existing):
     return keep
 
 
-def _safe(root, rel):
-    path = root
-    for part in Path(rel).parts:
-        path /= part
-        if path.is_symlink():
-            raise ValueError(f"Refusing symlink: {path}")
-    return path
-
-
-@contextmanager
-def _lock(root):
-    # No lock file or scratch space before scope validation.
-    if sys.platform == "win32":
-        yield
-        return
-    import fcntl
-    import os
-    fd = os.open(root, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
-
-
-def _publish(stage, changes):
-    """Make rollback copies before the first rename. Each destination is replaced atomically."""
-    backups = {}
-    for i, dst in enumerate(changes):
-        if dst.is_symlink():
-            raise ValueError(f"Refusing symlink: {dst}")
-        if dst.exists():
-            backups[dst] = stage / f"backup-{i}"
-            shutil.copy2(dst, backups[dst])
-    with ExitStack() as rollback:
-        for dst, candidate in changes.items():
-            for folder in reversed(dst.parents):
-                if not folder.exists():
-                    folder.mkdir()
-                    rollback.callback(folder.rmdir)
-            if candidate is None:
-                dst.unlink()
-            else:
-                candidate.replace(dst)
-            if dst in backups:
-                rollback.callback(backups[dst].replace, dst)
-            else:
-                rollback.callback(dst.unlink, missing_ok=True)
-        rollback.pop_all()
-
-
 # Respect strings/comments and leave numbers in CSS values alone.
 _SELECTOR = re.compile(
     r"""/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
-    r"""\[\s*data-slide\s*=\s*["']?(\d+)["']?\s*\]""", re.I | re.S)
+    r"""\[\s*data-slide\s*=\s*["']?(-1|\d+)["']?\s*\]""", re.I | re.S)
 _COUNTER = re.compile(r"\s*(\d+)(?:\s*/\s*(\d+))?\s*")
 _LINK = re.compile(r"(?:#(?:slide[-_]?|s)?|(?:\./)?(?:index\.html)?\?slide=)(\d+)(?=$|[&#])", re.I)
 _ATTR = re.compile(r"""([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
@@ -253,9 +201,9 @@ def _notes(raw, mapping, count):
 
 
 def _slides(root, folder, order, sources, stage):
-    theme_path = _safe(root, "web/theme.json")
-    notes = _safe(root, "notes/speaker-notes.md")
-    index = _safe(root, "web/index.html")
+    theme_path = safe(root, "web/theme.json")
+    notes = safe(root, "notes/speaker-notes.md")
+    index = safe(root, "web/index.html")
     theme = json.loads(theme_path.read_text(encoding="utf-8")) if theme_path.is_file() else {}
     v2 = theme.get("contract") == 2
     mapping = {old: pos for pos, old in enumerate(order, 1)}
@@ -303,7 +251,7 @@ def _slides(root, folder, order, sources, stage):
         src, changes[index], theme_path=changes.get(theme_path, theme_path) if theme_path.exists() else None)
     if not summary.get("ok") or summary["slide_count"] != len(order):
         raise ValueError("Incomplete candidate deck")
-    _publish(stage, changes)
+    publish(stage, changes)
     return dict(receipt, canvas=summary["canvas"], effective_tokens=summary["effective_tokens"],
                 warnings=summary["warnings"], notes_updated=notes in changes)
 
@@ -311,7 +259,7 @@ def _slides(root, folder, order, sources, stage):
 def _drafts(root, folder, order, sources, stage):
     from prepare_plate import stitch_grid
     changes = {p: None for p in sources.values()}
-    archive = _safe(root, "assets/reference/_archive") / uuid4().hex
+    archive = safe(root, "assets/reference/_archive") / uuid4().hex
     archived, paths = [], []
     for n, path in sources.items():
         if n not in order:
@@ -331,15 +279,15 @@ def _drafts(root, folder, order, sources, stage):
     for sheet, cols in sheets.items():
         changes[sheet] = stage / sheet.name
         stitch_grid(paths, changes[sheet], cols=cols)
-    _publish(stage, changes)
+    publish(stage, changes)
     return dict(archived=archived, overview_refreshed=True,
                 slides=[f"assets/reference/{p.name}" for p in paths])
 
 
 def manage(deck, layer, action, slides=None, order=None):
     root = Path(deck).resolve(strict=True)
-    with _lock(root):
-        folder = _safe(root, "web/slides" if layer == "slides" else "assets/reference")
+    with locked(root):
+        folder = safe(root, "web/slides" if layer == "slides" else "assets/reference")
         if not folder.is_dir():
             raise InvalidScope(f"No {layer} pages in {folder}")
         files = list(folder.iterdir())
@@ -364,8 +312,8 @@ def manage(deck, layer, action, slides=None, order=None):
             existing = sorted(sources)
             change = _drafts
         keep = _scope(action, slides, order, existing)
-        with TemporaryDirectory(prefix=".order-", dir=root) as tmp:
-            result = change(root, folder, keep, sources, Path(tmp))
+        with candidate(root) as stage:
+            result = change(root, folder, keep, sources, stage)
         return dict(ok=True, layer=layer, action=action, order=keep, remaining_count=len(keep),
                     deleted=sorted(set(existing)-set(keep)), **result)
 
@@ -383,8 +331,9 @@ def main():
     try:
         if any(group and len(group) != 1 for group in (args.slides, args.order)):
             raise InvalidScope("Specify a single --slides or --order list")
-        result = manage(args.deck, args.layer, args.action, args.slides and args.slides[0],
-                        args.order and args.order[0])
+        with interruptible():
+            result = manage(args.deck, args.layer, args.action, args.slides and args.slides[0],
+                            args.order and args.order[0])
     except Exception as exc:
         result = dict(ok=False, code="INVALID_SCOPE" if isinstance(exc, InvalidScope) else "CHANGE_FAILED",
                       error=str(exc))

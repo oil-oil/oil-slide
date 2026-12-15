@@ -183,48 +183,34 @@ export class OilSlideService extends TypertRemoteService {
     });
   }
 
-  async getDeckHtmlPreview(
+  private async readCurrentHtml(
     request: DeckHtmlPreviewRequest,
+    reader: typeof readDeckHtmlPreview,
     signal?: AbortSignal,
   ): Promise<DeckHtmlPreviewResult> {
     const workspaceRoot = this.resolveWorkspaceRoot(request.workspaceRoot);
-    if (workspaceRoot === null) {
+    try {
+      if (workspaceRoot === null) throw new Error("No workspaceRoot available");
+      const deck = await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || ".");
+      return await withDeckAccess(deck, signal, async () => {
+        await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
+        return reader(workspaceRoot, request.deckRelPath, { assets: this.assets, signal });
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
       return {
-        found: false,
-        deckRelPath: request.deckRelPath,
-        htmlRelPath: "",
-        slideCount: 0,
-        html: "",
-        error: "No workspaceRoot available",
+        found: false, deckRelPath: request.deckRelPath, htmlRelPath: "", slideCount: 0, html: "",
+        error: error instanceof Error ? error.message : String(error),
       };
     }
-    const deck = await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || ".");
-    return withDeckAccess(deck, signal, async () => {
-      await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
-      return readDeckHtmlPreview(workspaceRoot, request.deckRelPath, { assets: this.assets, signal });
-    });
   }
 
-  async getStandaloneDeckHtml(
-    request: DeckHtmlPreviewRequest,
-    signal?: AbortSignal,
-  ): Promise<DeckHtmlPreviewResult> {
-    const workspaceRoot = this.resolveWorkspaceRoot(request.workspaceRoot);
-    if (workspaceRoot === null) {
-      return {
-        found: false,
-        deckRelPath: request.deckRelPath,
-        htmlRelPath: "",
-        slideCount: 0,
-        html: "",
-        error: "No workspaceRoot available",
-      };
-    }
-    const deck = await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || ".");
-    return withDeckAccess(deck, signal, async () => {
-      await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
-      return readStandaloneDeckHtml(workspaceRoot, request.deckRelPath, { assets: this.assets, signal });
-    });
+  getDeckHtmlPreview(request: DeckHtmlPreviewRequest, signal?: AbortSignal) {
+    return this.readCurrentHtml(request, readDeckHtmlPreview, signal);
+  }
+
+  getStandaloneDeckHtml(request: DeckHtmlPreviewRequest, signal?: AbortSignal) {
+    return this.readCurrentHtml(request, readStandaloneDeckHtml, signal);
   }
 
   async getWorkspaceImageDataUrl(

@@ -43,24 +43,41 @@ export async function runCli(
   let stdout: string;
   let stderr: string;
   let exitCode = 0;
+  // execFile's AbortSignal can reject before the child has finished rolling
+  // back. Wait for process termination before handing the deck to a new reader.
+  options.signal?.throwIfAborted();
+  const child = run(bin, [path, ...args, "--json"], {
+    cwd, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: "utf8",
+  });
+  let forced: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const stop = () => {
+    if (forced) return;
+    child.child.kill("SIGTERM");
+    forced = setTimeout(() => child.child.kill("SIGKILL"), 1500);
+  };
+  const deadline = setTimeout(() => { timedOut = true; stop(); }, timeout);
+  options.signal?.addEventListener("abort", stop, { once: true });
   try {
-    ({ stdout, stderr } = await run(bin, [path, ...args, "--json"], {
-      cwd, signal: options.signal, timeout, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024,
-      encoding: "utf8", killSignal: "SIGKILL",
-    }));
+    ({ stdout, stderr } = await child);
   } catch (e) {
     options.signal?.throwIfAborted();
     const err = e as Error & { code?: string | number; killed?: boolean; stderr?: string; stdout?: string };
     stderr = err.stderr ?? "";
     stdout = err.stdout ?? "";
-    if (typeof err.code !== "number" || err.killed) {
+    if (timedOut || typeof err.code !== "number" || err.killed) {
       const reason = err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output exceeds buffer" :
-        err.killed ? `timeout after ${timeout}ms` : err.message;
+        timedOut ? `timeout after ${timeout}ms` : err.message;
       throw new CliFailure(`${script}: ${reason}`, null, {}, stderr);
     }
     exitCode = err.code;
+  } finally {
+    clearTimeout(deadline);
+    clearTimeout(forced);
+    options.signal?.removeEventListener("abort", stop);
   }
   options.signal?.throwIfAborted();
+  if (timedOut) throw new CliFailure(`${script}: timeout after ${timeout}ms`);
   const result = decode(stdout);
   if (!result) {
     if (exitCode !== 0) throw failure(script, decode(stderr) ?? {}, exitCode, stderr);

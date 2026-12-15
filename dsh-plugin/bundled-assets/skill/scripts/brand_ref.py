@@ -700,8 +700,11 @@ def _validate_logo(path: Path) -> None:
     if not path.is_file():
         raise FileNotFoundError(f"Logo file not found: {path}")
     if path.suffix.lower() == ".svg":
-        if ET.parse(path).getroot().tag.split("}")[-1] != "svg":
+        root = ET.parse(path).getroot()
+        if root.tag.split("}")[-1] != "svg":
             raise ValueError("Expected an SVG root element")
+        if not len(root):
+            raise ValueError("SVG logo has no graphic elements")
     else:
         with Image.open(path) as image:
             if not image.convert("RGBA").getbbox():
@@ -716,7 +719,11 @@ def _logo_error(path: Path, exc: Exception, as_json: bool) -> None:
                 continue
             try:
                 _validate_logo(other)
-            except (OSError, ValueError, ET.ParseError, Image.DecompressionBombError):
+                if other.suffix.lower() == ".svg":
+                    # A valid SVG document can still render entirely transparent.
+                    with tempfile.TemporaryDirectory(prefix="logo-probe-") as temp:
+                        rasterize_logo(other, Path(temp) / "preview.png", size_px=128)
+            except (OSError, ValueError, RuntimeError, ET.ParseError, Image.DecompressionBombError):
                 continue
             candidates.append(str(other))
             if len(candidates) == 12:

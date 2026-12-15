@@ -210,6 +210,52 @@ class CliTest(unittest.TestCase):
             self.assertEqual(page.locator("#deck-counter").inner_text(), "04 / 05")
             browser.close()
 
+    def test_canvas_keys_before_dimension_resolution(self):
+        (self.slides/"s01.html").write_text("<h1>First</h1>")
+        bad = {"widht": 1080, "height": "invalid"}
+        self.theme.write_text(json.dumps({"contract":2, "canvas":bad}))
+        result = self.assemble(code=1)
+        self.assertEqual(result["code"], "INVALID_THEME")
+        self.assertEqual(result["path"], "theme.canvas.widht")
+        self.assertEqual(result["allowed_keys"], ["height", "ratio", "width"])
+        self.assertFalse(self.index.exists())
+        for canvas in ["3:4", {"ratio":"3:4"}, {"width":1080, "height":1440}]:
+            self.theme.write_text(json.dumps({"contract":2, "canvas":canvas, "tokens":{"custom":"red"}}))
+            result = self.assemble()
+            self.assertEqual(result["canvas"]["height"], 1440)
+            self.assertEqual(result["effective_tokens"]["--custom"], "red")
+        self.theme.write_text(json.dumps({"canvas":bad}))
+        self.assertEqual(self.assemble()["canvas"]["width"], 1920)
+
+    def test_combined_page_text_and_compact_format(self):
+        center = '<p style="position:absolute;left:880px;top:520px">9 / 10</p>'
+        nested = ('<span class="page-num" style="position:absolute;right:70px;bottom:50px">'
+                  '<b>09</b> / <i>99</i><span style="display:none">1</span></span>')
+        wrapped = nested.replace('class="page-num"', 'class="page-num" data-role="page-num"')
+        deck_shell.compose_deck_file([{"html":center+counter} for counter in (nested, wrapped)], self.index)
+        report = self.check(code=1)
+        self.assertEqual([(e["code"], e["actual"]) for e in report["html"]["chrome_issues"]],
+                         [("PAGE_NUMBER_MISMATCH", "09 / 99")] * 2)
+        self.assertEqual([len(f["counters"]) for f in report["html"]["chrome_frames"]], [1, 1])
+        cfg = {"contract":2, "chrome":{"page":{"format":"{n:02}{N:02}", "x":1720, "y":980}}}
+        deck_shell.compose_deck_file([{"html":center}], self.index, cfg)
+        good = self.check()
+        self.assertEqual(good["html"]["chrome_frames"][0]["counters"][0]["text"], "0101")
+        self.index.write_text(self.index.read_text().replace(">0101<", ">1<"))
+        self.assertEqual(self.check(code=1)["html"]["chrome_issues"][0]["code"], "PAGE_NUMBER_MISMATCH")
+
+    def test_hidden_ancestor_raster(self):
+        Image.new("RGB", (200, 100), "navy").save(self.web/"shot.png")
+        for state, code in (("hidden", 0), ("visible", 1)):
+            body = (f'<p>Header</p><div style="content-visibility:{state};width:600px;height:300px;'
+                    'position:absolute;top:400px;left:80px"><div><img data-oid="hidden" '
+                    'src="shot.png" style="width:600px"></div></div>')
+            deck_shell.compose_deck_file([{"html":body}], self.index)
+            report = self.check(code=code)
+            self.assertEqual(report["delivery_ok"], not code)
+            self.assertEqual([issue["code"] for issue in report["html"]["chrome_issues"]],
+                             ["IMAGE_UPSCALED"] if code else [])
+
     def test_not_run(self):
         self.assertEqual(self.check(code=2)["verdict"], "not_run")
 
@@ -251,6 +297,8 @@ class CliTest(unittest.TestCase):
         self.assertIn('href="#slide-1"', self.index.read_text())
         self.assertIn(">01 / 01<", self.index.read_text())
         self.assertIn("[data-slide='-1']", self.theme.read_text())
+        again = self.manage("--action", "reorder", "--order", "1")
+        self.assertEqual(again["orphaned_rules"], 1)
 
     def test_nested_counters_and_notes_subheadings(self):
         (self.slides/"s01.html").write_text("<p>Start</p>")
@@ -315,6 +363,8 @@ class CliTest(unittest.TestCase):
     def test_logo_candidates(self):
         path = self.root/"real.png"
         Image.new("RGB", (60, 30), "navy").save(path)
+        (self.root/"blank.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>')
+        Image.new("RGBA", (20, 20), (1, 2, 3, 0)).save(self.root/"transparent.png")
         bad = self.root/"bad.png"
         bad.write_text("not an image")
         for logo in [bad, self.root/"missing.svg"]:

@@ -106,3 +106,31 @@ describe("preview watcher", () => {
     expect(published.mock.calls).toEqual([[notification]]);
   });
 });
+
+describe("delayed fullscreen entry", () => {
+  it.each(["released", "reentered", "other"])("honors current fullscreen ownership when %s", async state => {
+    const { claimFullscreen } = await import("../src/client/nativeFullscreen.ts");
+    const doc = parse("<div></div><aside></aside>");
+    const el = doc.querySelector("div")!;
+    let active: Element | null = null;
+    let finish!: () => void;
+    const late = new Promise<void>(resolve => { finish = resolve; });
+    const exit = vi.fn(async () => { active = null; });
+    Object.defineProperties(doc, {
+      fullscreenElement: { get: () => active },
+      exitFullscreen: { value: exit },
+    });
+    el.requestFullscreen = vi.fn(() => late);
+    const release = claimFullscreen(el);
+    release();
+    const newer = state === "reentered" ? claimFullscreen(el) : undefined;
+    active = state === "other" ? doc.querySelector("aside") : el;
+    finish();
+    await late;
+    expect(exit).toHaveBeenCalledTimes(state === "released" ? 1 : 0);
+    if (newer) {
+      newer();
+      expect(exit).toHaveBeenCalledTimes(1);
+    }
+  });
+});

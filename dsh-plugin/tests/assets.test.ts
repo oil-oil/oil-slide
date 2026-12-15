@@ -110,7 +110,7 @@ describe("committed plugin distribution", () => {
   it("ships the same CLI implementations that development mode uses", async () => {
     const { readFile } = await import("node:fs/promises");
     const mono = resolvePluginAssets(), packaged = resolvePluginAssets({ preferBundled: true });
-    for (const name of ["_deck_contract.py", "_chrome_checks.py", "manage_slides.py", "verify_deck.py",
+    for (const name of ["_deck_contract.py", "_chrome_checks.py", "_slide_transaction.py", "manage_slides.py", "verify_deck.py",
       "deck_shell.py", "brand_ref.py", "crop_asset.py", "fill_media_slot.py"]) {
       const source = await readFile(join(mono.scriptsDir, name));
       expect((await readFile(join(packaged.scriptsDir, name))).equals(source)).toBe(true);

@@ -5,11 +5,11 @@ import { lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, stat }
 import path, { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
-import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { defaultTreeAdapter, html, parse, serialize } from "parse5";
 import { homedir, tmpdir } from "node:os";
+import { createHash, randomUUID } from "node:crypto";
+import { defaultTreeAdapter, html, parse, serialize } from "parse5";
 import { BUNDLED_SKILL_RANK } from "@deepseek-ai/dsh-skill";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 const MIME_BY_EXT$1 = {
@@ -95,35 +95,6 @@ async function loadBrandAssets(brandDir) {
 	brandCache.set(brandDir, result);
 	return result;
 }
-/**
-* A preview can rebuild the index while a tool is changing fragments. Serialize
-* those operations by resolved deck directory, including the read after assembly.
-* Distinct decks never wait for one another. Failed jobs cannot poison the queue.
-*/
-const pending = /* @__PURE__ */ new Map();
-async function withDeckAccess(deck, signal, run) {
-	signal?.throwIfAborted();
-	const job = (pending.get(deck) ?? Promise.resolve()).then(() => {
-		signal?.throwIfAborted();
-		return run();
-	});
-	const release = () => {
-		if (pending.get(deck) === tail) pending.delete(deck);
-	};
-	const tail = job.then(release, release);
-	pending.set(deck, tail);
-	if (!signal) return job;
-	let abort;
-	const cancelled = new Promise((_, reject) => {
-		abort = () => reject(signal.reason);
-		signal.addEventListener("abort", abort, { once: true });
-	});
-	try {
-		return await Promise.race([job, cancelled]);
-	} finally {
-		signal.removeEventListener("abort", abort);
-	}
-}
 const run = promisify(execFile);
 var CliFailure = class extends Error {
 	exitCode;
@@ -156,28 +127,44 @@ async function runCli(bin, path, args, cwd, options = {}) {
 	let stdout;
 	let stderr;
 	let exitCode = 0;
+	options.signal?.throwIfAborted();
+	const child = run(bin, [
+		path,
+		...args,
+		"--json"
+	], {
+		cwd,
+		maxBuffer: options.maxBuffer ?? 16777216,
+		encoding: "utf8"
+	});
+	let forced;
+	let timedOut = false;
+	const stop = () => {
+		if (forced) return;
+		child.child.kill("SIGTERM");
+		forced = setTimeout(() => child.child.kill("SIGKILL"), 1500);
+	};
+	const deadline = setTimeout(() => {
+		timedOut = true;
+		stop();
+	}, timeout);
+	options.signal?.addEventListener("abort", stop, { once: true });
 	try {
-		({stdout, stderr} = await run(bin, [
-			path,
-			...args,
-			"--json"
-		], {
-			cwd,
-			signal: options.signal,
-			timeout,
-			maxBuffer: options.maxBuffer ?? 16777216,
-			encoding: "utf8",
-			killSignal: "SIGKILL"
-		}));
+		({stdout, stderr} = await child);
 	} catch (e) {
 		options.signal?.throwIfAborted();
 		const err = e;
 		stderr = err.stderr ?? "";
 		stdout = err.stdout ?? "";
-		if (typeof err.code !== "number" || err.killed) throw new CliFailure(`${script}: ${err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output exceeds buffer" : err.killed ? `timeout after ${timeout}ms` : err.message}`, null, {}, stderr);
+		if (timedOut || typeof err.code !== "number" || err.killed) throw new CliFailure(`${script}: ${err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output exceeds buffer" : timedOut ? `timeout after ${timeout}ms` : err.message}`, null, {}, stderr);
 		exitCode = err.code;
+	} finally {
+		clearTimeout(deadline);
+		clearTimeout(forced);
+		options.signal?.removeEventListener("abort", stop);
 	}
 	options.signal?.throwIfAborted();
+	if (timedOut) throw new CliFailure(`${script}: timeout after ${timeout}ms`);
 	const result = decode(stdout);
 	if (!result) {
 		if (exitCode !== 0) throw failure(script, decode(stderr) ?? {}, exitCode, stderr);
@@ -190,107 +177,6 @@ async function runCli(bin, path, args, cwd, options = {}) {
 		result,
 		exitCode,
 		stderr
-	};
-}
-/** Both the main frame and lazily reconstructed thumbnail frames are inert. */
-const PREVIEW_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
-const inactive = /* @__PURE__ */ new Set([
-	"script",
-	"iframe",
-	"frame",
-	"frameset",
-	"object",
-	"embed",
-	"base",
-	"link",
-	"noscript",
-	"template",
-	"portal",
-	"animate",
-	"animatemotion",
-	"animatetransform",
-	"set"
-]);
-const blocked = /* @__PURE__ */ new Set([
-	"srcdoc",
-	"srcset",
-	"imagesrcset",
-	"ping",
-	"action",
-	"formaction",
-	"autofocus",
-	"contenteditable",
-	"target",
-	"download",
-	"manifest",
-	"codebase",
-	"background"
-]);
-const urls = /* @__PURE__ */ new Set([
-	"src",
-	"href",
-	"xlink:href",
-	"poster",
-	"data",
-	"longdesc",
-	"usemap",
-	"cite"
-]);
-const cleanCss = (css) => css.replace(/@import\s+[^;]+;?/gi, "").replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (match, _, value) => /^(?:#|data:(?:image|font|application)\/)/i.test(value.trim()) ? match : "none");
-/** Parse as HTML, including foreign content and character references. Never change the offline player. */
-function inspectMarkup(raw, preview) {
-	const doc = parse(raw);
-	let slideCount = 0;
-	const pending = [];
-	const root = doc.childNodes.find(defaultTreeAdapter.isElementNode);
-	let policy;
-	if (root) pending.push([root, false]);
-	while (pending.length) {
-		const [node, nested] = pending.pop();
-		if (node === policy) continue;
-		const tag = node.tagName.toLowerCase();
-		if (preview) {
-			if (inactive.has(tag) || tag === "meta" && node.attrs.some((a) => a.name === "http-equiv")) {
-				defaultTreeAdapter.detachNode(node);
-				continue;
-			}
-			node.attrs = node.attrs.filter((attr) => {
-				const key = attr.name.toLowerCase();
-				if (key.startsWith("on") || blocked.has(key)) return false;
-				if (key === "style") attr.value = cleanCss(attr.value);
-				if (!urls.has(key)) return true;
-				const value = attr.value.replace(/[\u0000-\u0020]/g, "");
-				return value.startsWith("#") && tag !== "a" && tag !== "area" || /^data:image\//i.test(value) && [
-					"img",
-					"image",
-					"feimage",
-					"video"
-				].includes(tag);
-			});
-			if (tag === "style") {
-				for (const child of node.childNodes) if (defaultTreeAdapter.isTextNode(child)) child.value = cleanCss(child.value);
-			}
-			if (tag === "head" && node.namespaceURI === html.NS.HTML) {
-				const meta = defaultTreeAdapter.createElement("meta", html.NS.HTML, [{
-					name: "http-equiv",
-					value: "Content-Security-Policy"
-				}, {
-					name: "content",
-					value: PREVIEW_CSP
-				}]);
-				if (node.childNodes[0]) defaultTreeAdapter.insertBefore(node, meta, node.childNodes[0]);
-				else defaultTreeAdapter.appendChild(node, meta);
-				policy = meta;
-			}
-		}
-		const shared = node.attrs.some((a) => a.name === "data-oil-owned" && a.value === "chrome");
-		const slide = node.attrs.some((a) => a.name === "class" && a.value.split(/\s+/).includes("slide"));
-		if (slide && !nested && !shared) slideCount++;
-		for (const child of node.childNodes) if (defaultTreeAdapter.isElementNode(child)) pending.push([child, nested || shared || slide]);
-	}
-	return {
-		html: preview ? serialize(doc) : raw,
-		slideCount
 	};
 }
 const IMAGE_TOKEN_REFS = ["OIL_SLIDE_TOKEN", "OIL_TOKEN"];
@@ -361,7 +247,8 @@ const REQUIRED_SCRIPTS = [
 	"manage_slides.py",
 	"fill_media_slot.py",
 	"_deck_contract.py",
-	"_chrome_checks.py"
+	"_chrome_checks.py",
+	"_slide_transaction.py"
 ];
 const PYTHON_PROBE_SCRIPT = `
 import json, sys, os
@@ -585,6 +472,195 @@ async function runEnvironmentDoctor(options) {
 		pythonBin: py?.bin ?? null,
 		skillDir: assets.skillDir,
 		checks
+	};
+}
+async function recoverDeckIfNeeded(deck) {
+	if (!(await readdir(deck, { withFileTypes: true }).catch((err) => {
+		if (err.code === "ENOENT") return [];
+		throw err;
+	})).some((entry) => entry.isDirectory() && /^\.order-[a-f0-9]{32}$/.test(entry.name))) return;
+	const assets = resolvePluginAssets();
+	const python = await resolvePythonBinFast(assets);
+	if (!python) throw new Error("Python 3.10+ required to recover an interrupted slide edit");
+	await runCli(python, join(assets.scriptsDir, "_slide_transaction.py"), [deck], deck);
+}
+/**
+* A preview can rebuild the index while a tool is changing fragments. Serialize
+* those operations by resolved deck directory, including the read after assembly.
+* Distinct decks never wait for one another. Failed jobs cannot poison the queue.
+*/
+const pending = /* @__PURE__ */ new Map();
+async function withDeckAccess(deck, signal, run) {
+	signal?.throwIfAborted();
+	const previous = pending.get(deck) ?? Promise.resolve();
+	let started = false;
+	const job = previous.then(async () => {
+		started = true;
+		signal?.throwIfAborted();
+		await recoverDeckIfNeeded(deck);
+		signal?.throwIfAborted();
+		try {
+			return await run();
+		} catch (err) {
+			await recoverDeckIfNeeded(deck);
+			throw err;
+		}
+	});
+	const release = () => {
+		if (pending.get(deck) === tail) pending.delete(deck);
+	};
+	const tail = job.then(release, release);
+	pending.set(deck, tail);
+	if (!signal) return job;
+	let abort;
+	const cancelled = new Promise((_, reject) => {
+		abort = () => {
+			if (!started) reject(signal.reason);
+		};
+		signal.addEventListener("abort", abort, { once: true });
+	});
+	try {
+		return await Promise.race([job, cancelled]);
+	} finally {
+		signal.removeEventListener("abort", abort);
+	}
+}
+/** Both the main frame and lazily reconstructed thumbnail frames are inert. */
+const PREVIEW_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
+const inactive = /* @__PURE__ */ new Set([
+	"script",
+	"iframe",
+	"frame",
+	"frameset",
+	"object",
+	"embed",
+	"base",
+	"link",
+	"noscript",
+	"template",
+	"portal",
+	"animate",
+	"animatemotion",
+	"animatetransform",
+	"set"
+]);
+const blocked = /* @__PURE__ */ new Set([
+	"srcdoc",
+	"srcset",
+	"imagesrcset",
+	"ping",
+	"action",
+	"formaction",
+	"autofocus",
+	"contenteditable",
+	"target",
+	"download",
+	"manifest",
+	"codebase",
+	"background"
+]);
+const urls = /* @__PURE__ */ new Set([
+	"src",
+	"href",
+	"xlink:href",
+	"poster",
+	"data",
+	"longdesc",
+	"usemap",
+	"cite"
+]);
+const cleanCss = (css) => css.replace(/@import\s+[^;]+;?/gi, "").replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (match, _, value) => /^(?:#|data:(?:image|font|application)\/)/i.test(value.trim()) ? match : "none");
+/** Only nodes that fetch images and CSS are resources. Source examples, comments,
+* arbitrary data attributes and the player's script text must remain literal. */
+function parseResources(raw) {
+	const doc = parse(raw);
+	const images = [], styles = [], links = [];
+	const pending = doc.childNodes.filter(defaultTreeAdapter.isElementNode);
+	while (pending.length) {
+		const node = pending.pop();
+		const tag = node.tagName.toLowerCase();
+		for (const attr of node.attrs) {
+			if (attr.name === "style") styles.push(attr);
+			if (attr.name === "src" && (tag === "img" || tag === "input" && node.attrs.some((a) => a.name === "type" && a.value.toLowerCase() === "image")) || tag === "video" && attr.name === "poster" || ["image", "feimage"].includes(tag) && attr.name === "href") images.push(attr);
+		}
+		if (tag === "link" && node.attrs.some((a) => a.name === "rel" && /(?:^|\s)stylesheet(?:\s|$)/i.test(a.value))) {
+			const href = node.attrs.find((a) => a.name === "href")?.value;
+			const parent = node.parentNode;
+			if (href && parent) links.push({
+				href,
+				replace(css) {
+					const style = defaultTreeAdapter.createElement("style", html.NS.HTML, [{
+						name: "data-inlined-href",
+						value: href
+					}, ...node.attrs.filter((a) => a.name === "media")]);
+					defaultTreeAdapter.insertText(style, css.replace(/<\/style/gi, "\\3c /style"));
+					defaultTreeAdapter.insertBefore(parent, style, node);
+					defaultTreeAdapter.detachNode(node);
+				}
+			});
+		}
+		for (const child of node.childNodes) if (defaultTreeAdapter.isElementNode(child)) pending.push(child);
+		else if (tag === "style" && defaultTreeAdapter.isTextNode(child)) styles.push(child);
+	}
+	return {
+		doc,
+		images,
+		styles,
+		links
+	};
+}
+function inspectDocument(doc, preview, original) {
+	let slideCount = 0;
+	const pending = [];
+	const root = doc.childNodes.find(defaultTreeAdapter.isElementNode);
+	let policy;
+	if (root) pending.push([root, false]);
+	while (pending.length) {
+		const [node, nested] = pending.pop();
+		if (node === policy) continue;
+		const tag = node.tagName.toLowerCase();
+		if (preview) {
+			if (inactive.has(tag) || tag === "meta" && node.attrs.some((a) => a.name === "http-equiv")) {
+				defaultTreeAdapter.detachNode(node);
+				continue;
+			}
+			node.attrs = node.attrs.filter((attr) => {
+				const key = attr.name.toLowerCase();
+				if (key.startsWith("on") || blocked.has(key)) return false;
+				if (key === "style") attr.value = cleanCss(attr.value);
+				if (!urls.has(key)) return true;
+				const value = attr.value.replace(/[\u0000-\u0020]/g, "");
+				return value.startsWith("#") && tag !== "a" && tag !== "area" || /^data:image\//i.test(value) && [
+					"img",
+					"image",
+					"feimage",
+					"video"
+				].includes(tag);
+			});
+			if (tag === "style") {
+				for (const child of node.childNodes) if (defaultTreeAdapter.isTextNode(child)) child.value = cleanCss(child.value);
+			}
+			if (tag === "head" && node.namespaceURI === html.NS.HTML) {
+				const meta = defaultTreeAdapter.createElement("meta", html.NS.HTML, [{
+					name: "http-equiv",
+					value: "Content-Security-Policy"
+				}, {
+					name: "content",
+					value: PREVIEW_CSP
+				}]);
+				if (node.childNodes[0]) defaultTreeAdapter.insertBefore(node, meta, node.childNodes[0]);
+				else defaultTreeAdapter.appendChild(node, meta);
+				policy = meta;
+			}
+		}
+		const shared = node.attrs.some((a) => a.name === "data-oil-owned" && a.value === "chrome");
+		const slide = node.attrs.some((a) => a.name === "class" && a.value.split(/\s+/).includes("slide"));
+		if (slide && !nested && !shared) slideCount++;
+		for (const child of node.childNodes) if (defaultTreeAdapter.isElementNode(child)) pending.push([child, nested || shared || slide]);
+	}
+	return {
+		html: preview || original === void 0 ? serialize(doc) : original,
+		slideCount
 	};
 }
 const CACHE_DIR = join(tmpdir(), "dsh-oil-slide-img-cache-v1");
@@ -1040,6 +1116,7 @@ async function findPptxInDist(workspaceRoot, deckDir) {
 	} : null;
 }
 async function inspectDeckDir(workspaceRoot, deckDir) {
+	await recoverDeckIfNeeded(deckDir);
 	const refDirs = [join(deckDir, "assets", "reference"), join(deckDir, "reference")];
 	let rawRefImages = [];
 	for (const refDir of refDirs) {
@@ -1260,20 +1337,21 @@ async function inlineAssetUrl(deckRealRoot, baseDir, rawRef, cache, depMap, preO
 }
 async function collectCssAssetSpecs(cssText, deckRealRoot, cssDir, specsByPath) {
 	const matches = [...cssText.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)];
-	for (const m of matches) {
-		const realTarget = await resolveConfinedDeckAsset(deckRealRoot, cssDir, m[2] ?? "");
-		if (realTarget === null || specsByPath.has(realTarget)) continue;
-		const ext = extname(realTarget).toLowerCase();
-		if (MIME_BY_EXT[ext] === void 0) continue;
-		const info = await stat(realTarget).catch(() => null);
-		if (info === null || !info.isFile() || info.size > MAX_IMAGE_BYTES) continue;
-		specsByPath.set(realTarget, {
-			realPath: realTarget,
-			mtimeMs: info.mtimeMs,
-			size: info.size,
-			quality: INLINE_WEBP_QUALITY
-		});
-	}
+	for (const m of matches) await collectImageSpec(m[2] ?? "", deckRealRoot, cssDir, specsByPath);
+}
+async function collectImageSpec(rawUrl, deckRealRoot, base, specsByPath) {
+	const realTarget = await resolveConfinedDeckAsset(deckRealRoot, base, rawUrl);
+	if (realTarget === null || specsByPath.has(realTarget)) return;
+	const ext = extname(realTarget).toLowerCase();
+	if (MIME_BY_EXT[ext] === void 0) return;
+	const info = await stat(realTarget).catch(() => null);
+	if (info === null || !info.isFile() || info.size > MAX_IMAGE_BYTES) return;
+	specsByPath.set(realTarget, {
+		realPath: realTarget,
+		mtimeMs: info.mtimeMs,
+		size: info.size,
+		quality: INLINE_WEBP_QUALITY
+	});
 }
 async function rewriteCssAssetUrls(cssText, deckRealRoot, cssDir, cache, depMap, onMissing, preOptimized) {
 	const matches = [...cssText.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)];
@@ -1299,6 +1377,7 @@ async function buildInlinedDeckHtml(workspaceRoot, deckRelPath, options) {
 	const root = assertAbsoluteWorkspace(workspaceRoot);
 	const deckAbs = normalizedDeck === "." ? root : await resolveConfinedWorkspacePath(root, normalizedDeck);
 	const deckRealRoot = await realpath(deckAbs);
+	await recoverDeckIfNeeded(deckRealRoot);
 	const htmlAbs = await resolveConfinedWorkspacePath(deckRealRoot, "web/index.html");
 	const htmlRelPath = toPosix(relative(root, htmlAbs));
 	const htmlStat = await stat(htmlAbs).catch(() => null);
@@ -1312,8 +1391,10 @@ async function buildInlinedDeckHtml(workspaceRoot, deckRelPath, options) {
 	};
 	const optMode = options.assets !== void 0 ? "webp" : "raw";
 	const cacheKey = `${htmlAbs}:${options.stripScripts ? "preview" : "standalone"}:${optMode}`;
+	const raw = await readFile(htmlAbs, "utf8");
+	const htmlDigest = createHash("sha256").update(raw).digest("hex");
 	const existing = inlinedHtmlCache.get(cacheKey);
-	if (existing !== void 0 && await isCacheEntryFresh(existing)) {
+	if (existing?.htmlDigest === htmlDigest && await isCacheEntryFresh(existing)) {
 		setInlinedHtmlCache(cacheKey, existing);
 		return {
 			...existing.result,
@@ -1327,101 +1408,68 @@ async function buildInlinedDeckHtml(workspaceRoot, deckRelPath, options) {
 		mtimeMs: htmlStat.mtimeMs,
 		size: htmlStat.size
 	}]]);
-	let html = await readFile(htmlAbs, "utf8");
+	const { doc, images, styles, links } = parseResources(raw);
 	let cacheable = true;
 	const onMissing = () => {
 		cacheable = false;
 	};
-	const linkMatches = [...html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*>/gi)];
-	const resolvedLinks = [];
-	for (const m of linkMatches) {
-		const tag = m[0];
-		const href = tag.match(/\bhref=(["'])([^"']+)\1/i)?.[2];
-		if (href === void 0 || isExternalOrSpecialUrl(href)) continue;
-		const cssAbs = await resolveConfinedDeckAsset(deckRealRoot, htmlDir, href);
-		if (cssAbs === null || extname(cssAbs).toLowerCase() !== ".css") {
+	const css = styles.map((ref) => ({
+		value: ref.value,
+		dir: htmlDir,
+		apply: (value) => {
+			ref.value = value;
+		}
+	}));
+	for (const link of links) {
+		if (isExternalOrSpecialUrl(link.href)) continue;
+		const path = await resolveConfinedDeckAsset(deckRealRoot, htmlDir, link.href);
+		if (!path || extname(path).toLowerCase() !== ".css") {
 			onMissing();
 			continue;
 		}
-		const cssInfo = await stat(cssAbs).catch(() => null);
-		if (cssInfo === null || !cssInfo.isFile()) {
+		const info = await stat(path).catch(() => null);
+		if (!info?.isFile()) {
 			onMissing();
 			continue;
 		}
-		const cssRaw = await readFile(cssAbs, "utf8").catch(() => null);
-		if (cssRaw === null) {
+		const value = await readFile(path, "utf8").catch(() => null);
+		if (value === null) {
 			onMissing();
 			continue;
 		}
-		depMap.set(cssAbs, {
-			mtimeMs: cssInfo.mtimeMs,
-			size: cssInfo.size
+		depMap.set(path, {
+			mtimeMs: info.mtimeMs,
+			size: info.size
 		});
-		resolvedLinks.push({
-			tag,
-			href,
-			cssAbs,
-			cssRaw
+		css.push({
+			value,
+			dir: dirname(path),
+			apply: link.replace
 		});
 	}
 	let preOptimized;
+	const localImages = images.filter((ref) => !isExternalOrSpecialUrl(ref.value));
 	if (options.assets !== void 0) {
-		const specsByPath = /* @__PURE__ */ new Map();
-		for (const link of resolvedLinks) await collectCssAssetSpecs(link.cssRaw, deckRealRoot, dirname(link.cssAbs), specsByPath);
-		await collectCssAssetSpecs(html, deckRealRoot, htmlDir, specsByPath);
-		const attrScan = [...html.matchAll(/\b(src|poster|xlink:href|href)=(["'])([^"']+)\2/gi)];
-		for (const m of attrScan) {
-			const rawUrl = m[3] ?? "";
-			const ext = extname((rawUrl.split(/[?#]/)[0] ?? "").trim()).toLowerCase();
-			if (!IMAGE_EXTENSIONS.has(ext) || isExternalOrSpecialUrl(rawUrl)) continue;
-			const realTarget = await resolveConfinedDeckAsset(deckRealRoot, htmlDir, rawUrl);
-			if (realTarget === null || specsByPath.has(realTarget)) continue;
-			const info = await stat(realTarget).catch(() => null);
-			if (info === null || !info.isFile() || info.size > MAX_IMAGE_BYTES) continue;
-			specsByPath.set(realTarget, {
-				realPath: realTarget,
-				mtimeMs: info.mtimeMs,
-				size: info.size,
-				quality: INLINE_WEBP_QUALITY
-			});
-		}
-		if (specsByPath.size > 0) preOptimized = await optimizeImagesBatch([...specsByPath.values()], options.assets, options.signal);
+		const specs = /* @__PURE__ */ new Map();
+		for (const style of css) await collectCssAssetSpecs(style.value, deckRealRoot, style.dir, specs);
+		for (const ref of localImages) await collectImageSpec(ref.value, deckRealRoot, htmlDir, specs);
+		if (specs.size) preOptimized = await optimizeImagesBatch([...specs.values()], options.assets, options.signal);
 	}
-	for (const link of resolvedLinks) {
-		const cssRewritten = await rewriteCssAssetUrls(link.cssRaw, deckRealRoot, dirname(link.cssAbs), assetCache, depMap, onMissing, preOptimized);
-		html = html.replace(link.tag, `<style data-inlined-href="${link.href}">${cssRewritten}</style>`);
-	}
-	html = await rewriteCssAssetUrls(html, deckRealRoot, htmlDir, assetCache, depMap, onMissing, preOptimized);
-	const attrMatches = [...html.matchAll(/\b(src|poster|xlink:href|href)=(["'])([^"']+)\2/gi)];
-	if (attrMatches.length > 0) {
-		let rebuilt = "";
-		let cursor = 0;
-		for (const m of attrMatches) {
-			const start = m.index ?? 0;
-			const full = m[0];
-			const attrName = m[1] ?? "src";
-			const quote = m[2] ?? "\"";
-			const rawUrl = m[3] ?? "";
-			rebuilt += html.slice(cursor, start);
-			const ext = extname((rawUrl.split(/[?#]/)[0] ?? "").trim()).toLowerCase();
-			if (IMAGE_EXTENSIONS.has(ext) && !isExternalOrSpecialUrl(rawUrl)) {
-				const inlined = await inlineAssetUrl(deckRealRoot, htmlDir, rawUrl, assetCache, depMap, preOptimized);
-				if (inlined === null) onMissing();
-				rebuilt += inlined !== null ? `${attrName}=${quote}${inlined}${quote}` : full;
-			} else rebuilt += full;
-			cursor = start + full.length;
-		}
-		rebuilt += html.slice(cursor);
-		html = rebuilt;
+	for (const style of css) style.apply(await rewriteCssAssetUrls(style.value, deckRealRoot, style.dir, assetCache, depMap, onMissing, preOptimized));
+	for (const ref of localImages) {
+		const data = await inlineAssetUrl(deckRealRoot, htmlDir, ref.value, assetCache, depMap, preOptimized);
+		if (data === null) onMissing();
+		else ref.value = data;
 	}
 	options.signal?.throwIfAborted();
 	const result = {
 		found: true,
 		deckRelPath: normalizedDeck,
 		htmlRelPath,
-		...inspectMarkup(html, options.stripScripts)
+		...inspectDocument(doc, options.stripScripts)
 	};
 	if (cacheable) setInlinedHtmlCache(cacheKey, {
+		htmlDigest,
 		deps: [...depMap.entries()].map(([path, meta]) => ({
 			path,
 			...meta
@@ -1472,45 +1520,71 @@ const assembly = z.looseObject({
 		ratio: z.string()
 	})
 });
+const assemblies = /* @__PURE__ */ new Map();
+const digest = async (path) => createHash("sha256").update(await readFile(path)).digest("hex");
+async function sourceSnapshot(deck) {
+	const slides = await resolveConfinedWorkspacePath(deck, "web/slides");
+	if (!await statIfPresent(slides)) return null;
+	const names = (await readdir(slides)).filter((name) => !name.startsWith(".") && name.toLowerCase() !== "index.html" && /\.(html?|json)$/i.test(name)).sort();
+	if (!names.length) throw new Error("web/slides contains no fragments. Refusing to use an old index.");
+	const theme = await resolveConfinedWorkspacePath(deck, "web/theme.json");
+	const themeHash = await statIfPresent(theme) ? await digest(theme) : null;
+	const hash = createHash("sha256").update(JSON.stringify(["theme", themeHash]));
+	for (const name of names) {
+		const file = await resolveConfinedWorkspacePath(deck, join("web", "slides", name));
+		hash.update(JSON.stringify([
+			name,
+			(await stat(file)).mtimeMs,
+			await digest(file)
+		]));
+	}
+	return {
+		source: hash.digest("hex"),
+		slides,
+		theme: themeHash === null ? null : theme
+	};
+}
 async function maybeRebuildIndexFromSlides(options) {
 	options.signal?.throwIfAborted();
 	const root = await realpath(options.workspaceRoot ?? options.deckAbs);
 	const deck = await realpath(options.deckAbs);
 	if (deck !== root && !deck.startsWith(`${root}${sep}`)) throw new Error("Deck path escapes workspace");
+	const prior = assemblies.get(deck);
+	assemblies.delete(deck);
+	await recoverDeckIfNeeded(deck);
 	const html = await resolveConfinedWorkspacePath(deck, "web/index.html");
-	const slides = await resolveConfinedWorkspacePath(deck, "web/slides");
-	const theme = await resolveConfinedWorkspacePath(deck, "web/theme.json");
-	const dir = await statIfPresent(slides);
-	if (!dir) {
+	const current = await sourceSnapshot(deck);
+	if (!current) {
 		if (options.force) throw new Error("Missing web/slides directory");
 		return null;
 	}
-	const names = (await readdir(slides)).filter((name) => !name.startsWith(".") && name.toLowerCase() !== "index.html" && /\.(html?|json)$/i.test(name));
-	if (!names.length) throw new Error("web/slides contains no fragments. Refusing to use an old index.");
-	const themeInfo = await statIfPresent(theme);
-	let newest = Math.max(dir.mtimeMs, themeInfo?.mtimeMs ?? 0);
-	for (const name of names) {
-		const file = await resolveConfinedWorkspacePath(deck, join("web", "slides", name));
-		newest = Math.max(newest, (await stat(file)).mtimeMs);
+	if (!options.force && prior?.source === current.source && (await statIfPresent(html))?.isFile() && prior.index === await digest(html)) {
+		assemblies.set(deck, prior);
+		return null;
 	}
-	const index = await statIfPresent(html);
-	if (!options.force && index?.size && newest <= index.mtimeMs) return null;
 	const bin = typeof options.pythonBin === "function" ? await options.pythonBin() : options.pythonBin;
 	if (!bin) throw new Error("Python 3.10+ required to rebuild web/index.html");
 	const candidate = join(dirname(html), `.deck-${randomUUID()}.html`);
 	try {
 		const args = [
 			"--slides-dir",
-			slides,
+			current.slides,
 			"--out",
 			candidate
 		];
-		if (themeInfo) args.push("--theme", theme);
+		if (current.theme) args.push("--theme", current.theme);
 		const { result, exitCode } = await runCli(bin, join(options.scriptsDir, "deck_shell.py"), args, deck, { signal: options.signal });
 		const data = assembly.parse(result);
 		if (data.bytes !== (await stat(candidate)).size) throw new Error("Incomplete HTML candidate");
+		const index = await digest(candidate);
+		if ((await sourceSnapshot(deck))?.source !== current.source) throw new Error("Slide sources changed during assembly. Retry before consuming the deck.");
 		options.signal?.throwIfAborted();
 		await rename(candidate, html);
+		assemblies.set(deck, {
+			source: current.source,
+			index
+		});
+		if (assemblies.size > 128) assemblies.delete(assemblies.keys().next().value);
 		return {
 			...data,
 			exitCode,
@@ -1853,41 +1927,34 @@ var OilSlideService = class extends TypertRemoteService {
 			signal
 		});
 	}
-	async getDeckHtmlPreview(request, signal) {
+	async readCurrentHtml(request, reader, signal) {
 		const workspaceRoot = this.resolveWorkspaceRoot(request.workspaceRoot);
-		if (workspaceRoot === null) return {
-			found: false,
-			deckRelPath: request.deckRelPath,
-			htmlRelPath: "",
-			slideCount: 0,
-			html: "",
-			error: "No workspaceRoot available"
-		};
-		return withDeckAccess(await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || "."), signal, async () => {
-			await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
-			return readDeckHtmlPreview(workspaceRoot, request.deckRelPath, {
-				assets: this.assets,
-				signal
+		try {
+			if (workspaceRoot === null) throw new Error("No workspaceRoot available");
+			return await withDeckAccess(await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || "."), signal, async () => {
+				await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
+				return reader(workspaceRoot, request.deckRelPath, {
+					assets: this.assets,
+					signal
+				});
 			});
-		});
+		} catch (error) {
+			signal?.throwIfAborted();
+			return {
+				found: false,
+				deckRelPath: request.deckRelPath,
+				htmlRelPath: "",
+				slideCount: 0,
+				html: "",
+				error: error instanceof Error ? error.message : String(error)
+			};
+		}
 	}
-	async getStandaloneDeckHtml(request, signal) {
-		const workspaceRoot = this.resolveWorkspaceRoot(request.workspaceRoot);
-		if (workspaceRoot === null) return {
-			found: false,
-			deckRelPath: request.deckRelPath,
-			htmlRelPath: "",
-			slideCount: 0,
-			html: "",
-			error: "No workspaceRoot available"
-		};
-		return withDeckAccess(await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || "."), signal, async () => {
-			await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
-			return readStandaloneDeckHtml(workspaceRoot, request.deckRelPath, {
-				assets: this.assets,
-				signal
-			});
-		});
+	getDeckHtmlPreview(request, signal) {
+		return this.readCurrentHtml(request, readDeckHtmlPreview, signal);
+	}
+	getStandaloneDeckHtml(request, signal) {
+		return this.readCurrentHtml(request, readStandaloneDeckHtml, signal);
 	}
 	async getWorkspaceImageDataUrl(request, signal) {
 		const workspaceRoot = this.resolveWorkspaceRoot(request.workspaceRoot);
@@ -2076,7 +2143,12 @@ async function runDeckAction(assets, root, rel, action, signal) {
 			...err instanceof CliFailure ? err.receipt : {},
 			ok: false,
 			exitCode: err instanceof CliFailure ? err.exitCode : null,
-			...action.kind === "verify" ? { verdict: "not_run" } : {},
+			...action.kind === "verify" ? {
+				verdict: "not_run",
+				structural_ok: false,
+				verification_ok: false,
+				delivery_ok: false
+			} : {},
 			error: err instanceof Error ? err.message : String(err)
 		};
 	}
@@ -2091,6 +2163,7 @@ async function execute(assets, root, deck, action, signal) {
 		maxBuffer: 64 * 1024 ** 2
 	});
 	if (action.kind === "manage") {
+		signal?.throwIfAborted();
 		const args = [
 			"--deck",
 			deck,

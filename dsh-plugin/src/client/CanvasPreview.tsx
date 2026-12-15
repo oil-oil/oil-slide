@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { claimFullscreen } from "./nativeFullscreen.ts";
 import { parseCanvasSize, PREVIEW_META, slideElements } from "../shared/preview.ts";
 import type { DeckSlideInfo, DeckSummary } from "../shared/types.ts";
 import { tUi, type UiLocale } from "./i18n.ts";
@@ -578,21 +579,16 @@ export function CanvasPreview({
     [slideCount],
   );
 
-  // Native Fullscreen API sync & keyboard navigation while fullscreen
+  // Keep native ownership stable when navigating or rebinding key handlers.
   useEffect(() => {
-    if (!isFullscreen) {
-      nativeFsEnteredRef.current = false;
-      if (document.fullscreenElement && document.fullscreenElement === stageRef.current) {
-        void document.exitFullscreen().catch(() => {});
-      }
-      return;
-    }
+    nativeFsEnteredRef.current = false;
+    const stage = stageRef.current;
+    if (stage && isFullscreen) return claimFullscreen(stage);
+  }, [isFullscreen]);
 
+  useEffect(() => {
+    if (!isFullscreen) return;
     const el = stageRef.current;
-    if (el && typeof el.requestFullscreen === "function" && !document.fullscreenElement) {
-      void el.requestFullscreen().catch(() => {});
-    }
-
     const onFsChange = () => {
       if (!document.fullscreenElement) {
         if (nativeFsEnteredRef.current) {

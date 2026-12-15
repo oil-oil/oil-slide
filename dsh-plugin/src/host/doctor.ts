@@ -19,6 +19,7 @@ const REQUIRED_SCRIPTS = [
   "fill_media_slot.py",
   "_deck_contract.py",
   "_chrome_checks.py",
+  "_slide_transaction.py",
 ] as const;
 
 interface PythonProbeOutput {
