@@ -85,6 +85,7 @@ export interface CompileDeckPptxResult {
   outPath: string;
   pptxRelPath: string;
   durationMs: number;
+  exitCode?: number | null;
   stdout: string;
   stderr: string;
   error?: string;

@@ -32,13 +32,19 @@ dsh plugin --profile web add "github:oil-oil/oil-slide#path:/dsh-plugin"
 
 - **Single-source Skill registration**: Registers the bundled `oil-slide` skill (`SKILL.md`, `references/`, `scripts/`) via `ctx.skills.registerProvider`.
 - **Studio-aligned right-sidebar workspace (`Oil Slide`)** with automatic Chinese / English UI via DSH locale:
-  - **Drafts Gallery (`设计稿`)**: 16:9 design draft grid, exploration pool (`assets/explore/`), `2×2` overview, dark frosted lightbox with clickable page jump bar, citation copy, and one-click `Edit slide` prefill into the DSH composer.
-  - **Live HTML Canvas (`幻灯片`)**: Scaled 1920×1080 (and portrait 3:4) deck preview with inlined local assets, lazy-mounted bottom thumbnail strip, split-curtain / full-page draft comparison, and fullscreen presentation mode.
+  - **Drafts Gallery (`设计稿`)**: Uncropped multi-format design draft grid, exploration pool (`assets/explore/`), `2×2` overview, dark frosted lightbox with clickable page jump bar, citation copy, and one-click `Edit slide` prefill into the DSH composer.
+  - **Live HTML Canvas (`幻灯片`)**: Scaled 16:9, 3:4, 9:16 and 1:1 deck preview with inlined local assets, lazy-mounted bottom thumbnail strip, split-curtain / full-page draft comparison, and fullscreen presentation mode.
   - **One-click Export**: Download offline single-file standalone `.html` (with interactive slide navigation intact) or compile & open native editable `.pptx`.
 - **Host tools**:
   - `oil_slide_doctor`: Checks Python 3.10+, Pillow, `python-pptx`, Playwright/Chromium, `oil-slide` scripts, and Oil Slide image login status.
+  - `oil_slide_assemble` rebuilds fragments and returns the actual canvas and theme variables.
+  - `oil_slide_verify` runs Chromium HTML checks and returns the structural verdict, strict exit code, delivery status, chrome issues and skipped checks.
+  - `oil_slide_manage_slides` deletes or reorders physical pages in one layer. Check the unbound counters and orphaned CSS selectors before export.
+  - `oil_slide_media_slot` lists, fills or clears editable media slots. Shared chrome stays protected.
   - `oil_slide_compile_pptx`: Compiles `web/index.html` into an editable `.pptx` via `scripts/html_to_pptx.py --audit` (with optional background job execution).
   - `oil_slide_open_preview`: Expands and refreshes the right-sidebar panel on the `reference` or `canvas` tab.
+
+Preview frames disable scripts and external loads. Standalone exports preserve the original interactive player and other embedded scripts. Open exported HTML only from trusted decks.
 
 ## Image Sign-In & Credits
 

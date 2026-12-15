@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { lstat, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import { inspectMarkup } from "./preview.ts";
 import type { ResolvedPluginAssets } from "./assets.ts";
 import {
   buildOptimizeKey,
@@ -192,12 +193,25 @@ function labelForSlide(
   return filename.replace(/\.[^.]+$/, "");
 }
 
+// The recursive walk ignores symlink entries. Apply the same rule to fixed
+// child paths (assets/reference, web/index.html, dist, notes) before reading.
+async function localInfo(base: string, file: string) {
+  let current = base;
+  let info;
+  for (const part of relative(base, file).split(sep)) {
+    current = join(current, part);
+    info = await lstat(current).catch(() => null);
+    if (!info || info.isSymbolicLink()) return null;
+  }
+  return info ?? null;
+}
+
 async function listImagesInDir(
   workspaceRoot: string,
   dirPath: string,
   forceKind?: "verify" | "explore",
 ): Promise<DeckSlideInfo[]> {
-  if (!existsSync(dirPath)) return [];
+  if (!(await localInfo(workspaceRoot, dirPath))?.isDirectory()) return [];
   const entries = await readdir(dirPath, { withFileTypes: true }).catch(() => []);
   const items: DeckSlideInfo[] = [];
 
@@ -251,12 +265,12 @@ async function findPptxInDist(
   deckDir: string,
 ): Promise<{ relPath: string; mtimeMs: number } | null> {
   const distDir = join(deckDir, "dist");
-  if (!existsSync(distDir)) return null;
+  if (!(await localInfo(deckDir, distDir))?.isDirectory()) return null;
   const entries = await readdir(distDir, { withFileTypes: true }).catch(() => []);
   const pptxFiles: Array<{ relPath: string; mtimeMs: number; preferred: boolean }> = [];
   for (const entry of entries) {
     if (!entry.isFile() || extname(entry.name).toLowerCase() !== ".pptx") continue;
-    if (entry.name.startsWith("~$")) continue;
+    if (entry.name.startsWith("~$") || entry.name.startsWith(".")) continue;
     const abs = join(distDir, entry.name);
     const info = await stat(abs).catch(() => null);
     if (info === null) continue;
@@ -297,7 +311,8 @@ async function inspectDeckDir(
   );
 
   const htmlAbs = join(deckDir, "web", "index.html");
-  const htmlInfo = existsSync(htmlAbs) ? await stat(htmlAbs).catch(() => null) : null;
+  const entry = await localInfo(deckDir, htmlAbs);
+  const htmlInfo = entry?.isFile() ? entry : null;
   const pptx = await findPptxInDist(workspaceRoot, deckDir);
 
   if (
@@ -327,8 +342,20 @@ async function inspectDeckDir(
 
   const htmlRelPath = htmlInfo !== null ? toPosix(relative(workspaceRoot, htmlAbs)) : null;
   const pptxRelPath = pptx?.relPath ?? null;
-  const pptxStale =
-    htmlInfo !== null && pptx !== null ? htmlInfo.mtimeMs > pptx.mtimeMs + 1000 : false;
+  const notes = await localInfo(deckDir, join(deckDir, "notes", "speaker-notes.md"));
+  const theme = await localInfo(deckDir, join(deckDir, "web", "theme.json"));
+  const folder = join(deckDir, "web", "slides");
+  const fragments = await localInfo(deckDir, folder);
+  let sourceMs = Math.max(theme?.mtimeMs ?? 0, htmlInfo?.mtimeMs ?? 0);
+  if (fragments?.isDirectory()) {
+    sourceMs = Math.max(sourceMs, fragments.mtimeMs);
+    for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+      if (!entry.isFile() || !/\.(?:html?|json)$/i.test(entry.name)) continue;
+      const fragment = await stat(join(folder, entry.name)).catch(() => null);
+      sourceMs = Math.max(sourceMs, fragment?.mtimeMs ?? 0);
+    }
+  }
+  const pptxStale = pptx !== null && Math.max(sourceMs, notes?.mtimeMs ?? 0) > pptx.mtimeMs;
 
   return {
     id: relPath,
@@ -341,7 +368,7 @@ async function inspectDeckDir(
     verifyImages,
     htmlRelPath,
     pptxRelPath,
-    htmlUpdatedAt: htmlInfo !== null ? new Date(htmlInfo.mtimeMs).toISOString() : null,
+    htmlUpdatedAt: htmlInfo !== null ? new Date(sourceMs).toISOString() : null,
     pptxUpdatedAt: pptx !== null ? new Date(pptx.mtimeMs).toISOString() : null,
     pptxStale,
     updatedAt: new Date(latestMs).toISOString(),
@@ -600,6 +627,7 @@ async function rewriteCssAssetUrls(
   cssDir: string,
   cache: Map<string, string>,
   depMap: Map<string, { mtimeMs: number; size: number }>,
+  onMissing: () => void,
   preOptimized?: Map<string, OptimizedImageResult>,
 ): Promise<string> {
   const matches = [...cssText.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)];
@@ -614,6 +642,7 @@ async function rewriteCssAssetUrls(
     const rawUrl = m[2] ?? "";
     out += cssText.slice(cursor, start);
     const inlined = await inlineAssetUrl(deckRealRoot, cssDir, rawUrl, cache, depMap, preOptimized);
+    if (inlined === null && !isExternalOrSpecialUrl(rawUrl)) onMissing();
     out += inlined !== null ? `url(${quote}${inlined}${quote})` : full;
     cursor = start + full.length;
   }
@@ -637,7 +666,7 @@ async function buildInlinedDeckHtml(
       ? root
       : await resolveConfinedWorkspacePath(root, normalizedDeck);
   const deckRealRoot = await realpath(deckAbs);
-  const htmlAbs = join(deckRealRoot, "web", "index.html");
+  const htmlAbs = await resolveConfinedWorkspacePath(deckRealRoot, "web/index.html");
   const htmlRelPath = toPosix(relative(root, htmlAbs));
 
   const htmlStat = await stat(htmlAbs).catch(() => null);
@@ -667,6 +696,10 @@ async function buildInlinedDeckHtml(
     [htmlAbs, { mtimeMs: htmlStat.mtimeMs, size: htmlStat.size }],
   ]);
   let html = await readFile(htmlAbs, "utf8");
+  // Draft assets may arrive after the HTML. A missing dependency has no mtime
+  // to invalidate a cache entry, so retry it on the next preview request.
+  let cacheable = true;
+  const onMissing = () => { cacheable = false; };
 
   // 1. Collect linked stylesheets & pre-scan all local images so WebP conversion runs in ONE batch
   const linkMatches = [...html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*>/gi)];
@@ -677,11 +710,11 @@ async function buildInlinedDeckHtml(
     const href = hrefMatch?.[2];
     if (href === undefined || isExternalOrSpecialUrl(href)) continue;
     const cssAbs = await resolveConfinedDeckAsset(deckRealRoot, htmlDir, href);
-    if (cssAbs === null || extname(cssAbs).toLowerCase() !== ".css") continue;
+    if (cssAbs === null || extname(cssAbs).toLowerCase() !== ".css") { onMissing(); continue; }
     const cssInfo = await stat(cssAbs).catch(() => null);
-    if (cssInfo === null || !cssInfo.isFile()) continue;
+    if (cssInfo === null || !cssInfo.isFile()) { onMissing(); continue; }
     const cssRaw = await readFile(cssAbs, "utf8").catch(() => null);
-    if (cssRaw === null) continue;
+    if (cssRaw === null) { onMissing(); continue; }
     depMap.set(cssAbs, { mtimeMs: cssInfo.mtimeMs, size: cssInfo.size });
     resolvedLinks.push({ tag, href, cssAbs, cssRaw });
   }
@@ -721,13 +754,14 @@ async function buildInlinedDeckHtml(
       dirname(link.cssAbs),
       assetCache,
       depMap,
+      onMissing,
       preOptimized,
     );
     html = html.replace(link.tag, `<style data-inlined-href="${link.href}">${cssRewritten}</style>`);
   }
 
   // 2. Rewrite url(...) inside inline <style> blocks and style="..." attributes
-  html = await rewriteCssAssetUrls(html, deckRealRoot, htmlDir, assetCache, depMap, preOptimized);
+  html = await rewriteCssAssetUrls(html, deckRealRoot, htmlDir, assetCache, depMap, onMissing, preOptimized);
 
   // 3. Inline relative src="..." / xlink:href="..." / href="..." for image assets
   const attrMatches = [...html.matchAll(/\b(src|poster|xlink:href|href)=(["'])([^"']+)\2/gi)];
@@ -744,6 +778,7 @@ async function buildInlinedDeckHtml(
       const ext = extname((rawUrl.split(/[?#]/)[0] ?? "").trim()).toLowerCase();
       if (IMAGE_EXTENSIONS.has(ext) && !isExternalOrSpecialUrl(rawUrl)) {
         const inlined = await inlineAssetUrl(deckRealRoot, htmlDir, rawUrl, assetCache, depMap, preOptimized);
+        if (inlined === null) onMissing();
         rebuilt += inlined !== null ? `${attrName}=${quote}${inlined}${quote}` : full;
       } else {
         rebuilt += full;
@@ -754,23 +789,15 @@ async function buildInlinedDeckHtml(
     html = rebuilt;
   }
 
-  // 4. Strip <script> blocks only for sandboxed preview; keep interactive deck navigation for standalone HTML export
-  if (options.stripScripts) {
-    html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
-  }
-
-  // Count `.slide` elements
-  const slideMatches = html.match(/class=(["'])[^"']*\bslide\b[^"']*\1/gi);
-  const slideCount = slideMatches?.length ?? 0;
-
+  options.signal?.throwIfAborted();
+  const parsed = inspectMarkup(html, options.stripScripts);
   const result: DeckHtmlPreviewResult = {
     found: true,
     deckRelPath: normalizedDeck,
     htmlRelPath,
-    slideCount,
-    html,
+    ...parsed,
   };
-  setInlinedHtmlCache(cacheKey, {
+  if (cacheable) setInlinedHtmlCache(cacheKey, {
     deps: [...depMap.entries()].map(([path, meta]) => ({ path, ...meta })),
     result,
   });

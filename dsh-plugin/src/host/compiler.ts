@@ -1,23 +1,28 @@
-import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, readdir, realpath, stat } from "node:fs/promises";
+import { mkdir, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
-import { promisify } from "node:util";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
 
 import type { ResolvedPluginAssets } from "./assets.ts";
+import { CliFailure, runCli } from "./cli.ts";
 import { assertAbsoluteWorkspace, resolveConfinedWorkspacePath } from "./decks.ts";
 import { resolveBestPython } from "./doctor.ts";
 import type { CompileDeckPptxResult } from "../shared/types.ts";
 
-const execFileAsync = promisify(execFile);
-
-function isSlideFragmentFilename(name: string): boolean {
-  return (
-    !name.startsWith(".") &&
-    name.toLowerCase() !== "index.html" &&
-    /\.(?:html|htm|json)$/i.test(name)
-  );
+async function statIfPresent(path: string) {
+  try {
+    return await stat(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
 }
+
+const assembly = z.looseObject({
+  ok: z.literal(true), slide_count: z.int().positive(), bytes: z.int().positive(),
+  effective_tokens: z.record(z.string(), z.string()),
+  canvas: z.object({ width: z.int().positive(), height: z.int().positive(), ratio: z.string() }),
+});
 
 export async function maybeRebuildIndexFromSlides(options: {
   pythonBin: string | (() => Promise<string | null>);
@@ -26,91 +31,47 @@ export async function maybeRebuildIndexFromSlides(options: {
   htmlAbs: string;
   workspaceRoot?: string;
   signal?: AbortSignal;
-}): Promise<void> {
-  const rawRoot = options.workspaceRoot ?? options.deckAbs;
-  const realRoot = await realpath(rawRoot);
-  const realDeckAbs = await realpath(options.deckAbs);
-  const deckRel = relative(realRoot, realDeckAbs);
-  if (deckRel.startsWith("..") || deckRel.includes(`..${sep}`)) {
-    throw new Error(`Deck path escapes workspace: "${options.deckAbs}"`);
+  force?: boolean;
+}) {
+  options.signal?.throwIfAborted();
+  const root = await realpath(options.workspaceRoot ?? options.deckAbs);
+  const deck = await realpath(options.deckAbs);
+  if (deck !== root && !deck.startsWith(`${root}${sep}`)) throw new Error("Deck path escapes workspace");
+  const html = await resolveConfinedWorkspacePath(deck, "web/index.html");
+  const slides = await resolveConfinedWorkspacePath(deck, "web/slides");
+  const theme = await resolveConfinedWorkspacePath(deck, "web/theme.json");
+  const dir = await statIfPresent(slides);
+  if (!dir) {
+    if (options.force) throw new Error("Missing web/slides directory");
+    return null; // Standalone HTML deck.
   }
-  const relJoin = (...parts: string[]) => (deckRel === "" ? join(...parts) : join(deckRel, ...parts));
-  const htmlRel =
-    options.htmlAbs === realRoot || options.htmlAbs.startsWith(`${realRoot}${sep}`)
-      ? relative(realRoot, options.htmlAbs)
-      : relative(rawRoot, options.htmlAbs);
-
-  const slidesDir = await resolveConfinedWorkspacePath(realRoot, relJoin("web", "slides"));
-  const themePath = await resolveConfinedWorkspacePath(realRoot, relJoin("web", "theme.json"));
-  const confinedHtmlAbs = await resolveConfinedWorkspacePath(realRoot, htmlRel);
-  const shellScript = join(options.scriptsDir, "deck_shell.py");
-  if (!existsSync(slidesDir) || !existsSync(shellScript)) return;
-
-  let entries: string[];
+  const names = (await readdir(slides)).filter((name) =>
+    !name.startsWith(".") && name.toLowerCase() !== "index.html" && /\.(html?|json)$/i.test(name));
+  if (!names.length) throw new Error("web/slides contains no fragments. Refusing to use an old index.");
+  const themeInfo = await statIfPresent(theme);
+  let newest = Math.max(dir.mtimeMs, themeInfo?.mtimeMs ?? 0);
+  for (const name of names) {
+    const file = await resolveConfinedWorkspacePath(deck, join("web", "slides", name));
+    newest = Math.max(newest, (await stat(file)).mtimeMs);
+  }
+  const index = await statIfPresent(html);
+  if (!options.force && index?.size && newest <= index.mtimeMs) return null;
+  const bin = typeof options.pythonBin === "function" ? await options.pythonBin() : options.pythonBin;
+  if (!bin) throw new Error("Python 3.10+ required to rebuild web/index.html");
+  const candidate = join(dirname(html), `.deck-${randomUUID()}.html`);
   try {
-    entries = (await readdir(slidesDir)).filter(isSlideFragmentFilename);
-  } catch {
-    return;
+    const args = ["--slides-dir", slides, "--out", candidate];
+    if (themeInfo) args.push("--theme", theme);
+    const { result, exitCode } = await runCli(bin, join(options.scriptsDir, "deck_shell.py"), args, deck,
+      { signal: options.signal });
+    const data = assembly.parse(result);
+    if (data.bytes !== (await stat(candidate)).size) throw new Error("Incomplete HTML candidate");
+    options.signal?.throwIfAborted();
+    await rename(candidate, html);
+    return { ...data, exitCode, out: html };
+  } finally {
+    await rm(candidate, { force: true });
   }
-  if (entries.length === 0) return;
-
-  let htmlMtimeMs = 0;
-  if (existsSync(confinedHtmlAbs)) {
-    try {
-      htmlMtimeMs = (await stat(confinedHtmlAbs)).mtimeMs;
-    } catch {
-      htmlMtimeMs = 0;
-    }
-  }
-
-  let newestSrcMs = 0;
-  try {
-    newestSrcMs = (await stat(slidesDir)).mtimeMs;
-  } catch {
-    // ignore race
-  }
-  for (const name of entries) {
-    try {
-      const m = (await stat(join(slidesDir, name))).mtimeMs;
-      if (m > newestSrcMs) newestSrcMs = m;
-    } catch {
-      // ignore race
-    }
-  }
-  if (existsSync(themePath)) {
-    try {
-      const m = (await stat(themePath)).mtimeMs;
-      if (m > newestSrcMs) newestSrcMs = m;
-    } catch {
-      // ignore race
-    }
-  }
-
-  if (htmlMtimeMs > 0 && newestSrcMs <= htmlMtimeMs) return;
-
-  const resolvedBin =
-    typeof options.pythonBin === "function" ? await options.pythonBin() : options.pythonBin;
-  if (resolvedBin === null || resolvedBin === "") return;
-
-  const args = [shellScript, "--slides-dir", slidesDir, "--out", confinedHtmlAbs, "--json"];
-  if (existsSync(themePath)) {
-    args.push("--theme", themePath);
-  }
-  await execFileAsync(resolvedBin, args, {
-    cwd: options.deckAbs,
-    timeout: 60_000,
-    maxBuffer: 4 * 1024 * 1024,
-    signal: options.signal,
-  });
-}
-
-function toPosix(p: string): string {
-  return p.split(sep).join("/");
-}
-
-function trimLog(text: string, maxChars = 4000): string {
-  if (text.length <= maxChars) return text;
-  return `…(truncated)\n${text.slice(-maxChars)}`;
 }
 
 export async function compileDeckToPptx(options: {
@@ -121,134 +82,44 @@ export async function compileDeckToPptx(options: {
   signal?: AbortSignal;
 }): Promise<CompileDeckPptxResult> {
   const started = Date.now();
-  const root = assertAbsoluteWorkspace(options.workspaceRoot);
-  const realRoot = await realpath(root);
-  const normalizedDeckRel = options.deckRelPath.trim() === "" ? "." : options.deckRelPath.trim();
-
-  const deckAbs =
-    normalizedDeckRel === "."
-      ? realRoot
-      : await resolveConfinedWorkspacePath(realRoot, normalizedDeckRel);
-
-  const htmlRel =
-    normalizedDeckRel === "."
-      ? "web/index.html"
-      : `${normalizedDeckRel.replace(/\/+$/, "")}/web/index.html`;
-  const htmlAbs = await resolveConfinedWorkspacePath(realRoot, htmlRel);
-  const defaultOutRel =
-    normalizedDeckRel === "."
-      ? "dist/deck.pptx"
-      : `${normalizedDeckRel.replace(/\/+$/, "")}/dist/deck.pptx`;
-  const targetOutRel =
-    options.outRelPath !== undefined && options.outRelPath.trim() !== ""
-      ? options.outRelPath.trim()
-      : defaultOutRel;
-  const outAbs = await resolveConfinedWorkspacePath(realRoot, targetOutRel);
-  const pptxRelPath = toPosix(relative(realRoot, outAbs));
-
-  const scriptPath = join(options.assets.scriptsDir, "html_to_pptx.py");
-  if (!existsSync(scriptPath)) {
-    return {
-      ok: false,
-      deckRelPath: normalizedDeckRel,
-      htmlPath: htmlAbs,
-      outPath: outAbs,
-      pptxRelPath,
-      durationMs: Date.now() - started,
-      stdout: "",
-      stderr: "",
-      error: `Missing compiler script: ${scriptPath}`,
-    };
-  }
-
-  const py = await resolveBestPython(options.assets, options.signal);
-  if (py === null) {
-    return {
-      ok: false,
-      deckRelPath: normalizedDeckRel,
-      htmlPath: htmlAbs,
-      outPath: outAbs,
-      pptxRelPath,
-      durationMs: Date.now() - started,
-      stdout: "",
-      stderr: "",
-      error: "Python 3.10+ runtime not found. Run oil_slide_doctor for details.",
-    };
-  }
-
+  const root = await realpath(assertAbsoluteWorkspace(options.workspaceRoot));
+  const deckRelPath = options.deckRelPath.trim() || ".";
+  const deckAbs = await resolveConfinedWorkspacePath(root, deckRelPath);
+  const htmlPath = await resolveConfinedWorkspacePath(deckAbs, "web/index.html");
+  const outPath = await resolveConfinedWorkspacePath(root, options.outRelPath ?? join(deckRelPath, "dist/deck.pptx"));
+  if (!/\.pptx$/i.test(outPath)) throw new Error("outRelPath must end in .pptx");
+  const pptxRelPath = relative(root, outPath).split(sep).join("/");
+  const common = { deckRelPath, htmlPath, outPath, pptxRelPath };
+  const candidate = join(dirname(outPath), `.compile-${randomUUID()}.pptx`);
   try {
+    const py = await resolveBestPython(options.assets, options.signal);
+    if (!py) throw new Error("Python 3.10+ required. Run oil_slide_doctor.");
     await maybeRebuildIndexFromSlides({
-      pythonBin: py.bin,
-      scriptsDir: options.assets.scriptsDir,
-      deckAbs,
-      htmlAbs,
-      workspaceRoot: realRoot,
-      signal: options.signal,
+      pythonBin: py.bin, scriptsDir: options.assets.scriptsDir, deckAbs, htmlAbs: htmlPath,
+      workspaceRoot: root, signal: options.signal,
     });
-  } catch (error) {
-    const err = error as Error & { stdout?: string; stderr?: string };
-    return {
-      ok: false,
-      deckRelPath: normalizedDeckRel,
-      htmlPath: htmlAbs,
-      outPath: outAbs,
-      pptxRelPath,
-      durationMs: Date.now() - started,
-      stdout: trimLog(err.stdout ?? ""),
-      stderr: trimLog(err.stderr ?? ""),
-      error: `Failed to rebuild web/index.html from web/slides/: ${err.message}`,
-    };
-  }
-
-  if (!existsSync(htmlAbs)) {
-    return {
-      ok: false,
-      deckRelPath: normalizedDeckRel,
-      htmlPath: htmlAbs,
-      outPath: outAbs,
-      pptxRelPath,
-      durationMs: Date.now() - started,
-      stdout: "",
-      stderr: "",
-      error: `Missing HTML deck entry: ${htmlAbs}`,
-    };
-  }
-
-  await mkdir(dirname(outAbs), { recursive: true });
-
-  try {
-    const { stdout, stderr } = await execFileAsync(
-      py.bin,
-      [scriptPath, "--html", htmlAbs, "--out", outAbs, "--audit"],
-      {
-        cwd: deckAbs,
-        timeout: 180_000,
-        maxBuffer: 8 * 1024 * 1024,
-        signal: options.signal,
-      },
-    );
-    return {
-      ok: true,
-      deckRelPath: normalizedDeckRel,
-      htmlPath: htmlAbs,
-      outPath: outAbs,
-      pptxRelPath,
-      durationMs: Date.now() - started,
-      stdout: trimLog(stdout),
-      stderr: trimLog(stderr),
-    };
-  } catch (error) {
-    const err = error as Error & { stdout?: string; stderr?: string };
-    return {
-      ok: false,
-      deckRelPath: normalizedDeckRel,
-      htmlPath: htmlAbs,
-      outPath: outAbs,
-      pptxRelPath,
-      durationMs: Date.now() - started,
-      stdout: trimLog(err.stdout ?? ""),
-      stderr: trimLog(err.stderr ?? ""),
-      error: err.message,
-    };
+    if (!(await statIfPresent(htmlPath))?.isFile()) throw new Error(`Missing HTML deck entry: ${htmlPath}`);
+    await resolveConfinedWorkspacePath(deckAbs, "notes/speaker-notes.md");
+    await mkdir(dirname(outPath), { recursive: true });
+    const { result, stderr, exitCode } = await runCli(py.bin, join(options.assets.scriptsDir, "html_to_pptx.py"),
+      ["--html", htmlPath, "--out", candidate, "--audit"], deckAbs, { signal: options.signal, timeout: 300_000 });
+    const data = z.looseObject({
+      audit: z.looseObject({ ok: z.literal(true), issues: z.array(z.string()).length(0) }),
+      bytes: z.int().positive(), slide_count: z.int().positive(),
+    }).parse(result);
+    if ((await stat(candidate)).size !== data.bytes) throw new Error("Incomplete PPTX candidate");
+    options.signal?.throwIfAborted();
+    await rename(candidate, outPath);
+    return { ...common, ok: true, exitCode, durationMs: Date.now()-started,
+      stdout: JSON.stringify({ ...data, out: outPath, audit: { ...data.audit, pptx_path: outPath } }), stderr };
+  } catch (err) {
+    options.signal?.throwIfAborted();
+    return { ...common, ok: false, durationMs: Date.now()-started,
+      exitCode: err instanceof CliFailure ? err.exitCode : null,
+      stdout: err instanceof CliFailure ? JSON.stringify(err.receipt) : "",
+      stderr: err instanceof CliFailure ? err.stderr : "",
+      error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    await rm(candidate, { force: true });
   }
 }

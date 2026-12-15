@@ -1,6 +1,5 @@
 import { z } from "zod";
-// src/shared/schemas.ts
-const emptyRequestSchema = z.object({});
+const emptyRequestSchema = z.strictObject({});
 const brandAssetsResultSchema = z.object({
 	markDataUrl: z.string(),
 	emptyDeckCobaltDataUrl: z.string().default("")
@@ -35,12 +34,12 @@ const deckSummarySchema = z.object({
 	pptxStale: z.boolean(),
 	updatedAt: z.string()
 });
-const scanDecksRequestSchema = z.object({ workspaceRoot: z.string().optional() });
+const scanDecksRequestSchema = z.strictObject({ workspaceRoot: z.string().optional() });
 const scanDecksResultSchema = z.object({
 	workspaceRoot: z.string().nullable(),
 	decks: z.array(deckSummarySchema)
 });
-const deckHtmlPreviewRequestSchema = z.object({
+const deckHtmlPreviewRequestSchema = z.strictObject({
 	workspaceRoot: z.string().optional(),
 	deckRelPath: z.string()
 });
@@ -52,7 +51,7 @@ const deckHtmlPreviewResultSchema = z.object({
 	html: z.string(),
 	error: z.string().optional()
 });
-const workspaceImageRequestSchema = z.object({
+const workspaceImageRequestSchema = z.strictObject({
 	workspaceRoot: z.string().optional(),
 	relPath: z.string().min(1),
 	maxWidth: z.number().int().min(64).max(4096).optional(),
@@ -65,10 +64,10 @@ const workspaceImageResultSchema = z.object({
 	dataUrl: z.string(),
 	error: z.string().optional()
 });
-const compileDeckPptxRequestSchema = z.object({
+const compileDeckPptxRequestSchema = z.strictObject({
 	workspaceRoot: z.string().optional(),
 	deckRelPath: z.string(),
-	outRelPath: z.string().optional()
+	outRelPath: z.string().trim().regex(/\.pptx$/i).optional()
 });
 const compileDeckPptxResultSchema = z.object({
 	ok: z.boolean(),
@@ -77,11 +76,12 @@ const compileDeckPptxResultSchema = z.object({
 	outPath: z.string(),
 	pptxRelPath: z.string(),
 	durationMs: z.number(),
+	exitCode: z.int().nullable().optional(),
 	stdout: z.string(),
 	stderr: z.string(),
 	error: z.string().optional()
 });
-const doctorRequestSchema = z.object({ workspaceRoot: z.string().optional() });
+const doctorRequestSchema = z.strictObject({ workspaceRoot: z.string().optional() });
 const doctorCheckSchema = z.object({
 	id: z.string(),
 	label: z.string(),
@@ -104,7 +104,7 @@ const previewSignalSchema = z.object({
 	workspaceRoot: z.string().nullable(),
 	emittedAt: z.string()
 });
-const waitPreviewSignalRequestSchema = z.object({
+const waitPreviewSignalRequestSchema = z.strictObject({
 	afterSeq: z.number().int().min(-1),
 	timeoutMs: z.number().int().min(100).max(3e4).optional()
 });
@@ -119,7 +119,6 @@ const doctorReportSchema = z.object({
 	skillDir: z.string(),
 	checks: z.array(doctorCheckSchema)
 });
-// src/shared/remote-contract.ts
 const PACKAGE_NAME = "dsh-oil-slide";
 const REMOTE_NAMESPACE = "oilSlide";
 function codec(typeSymbol, schema) {
@@ -154,7 +153,6 @@ function invocation(method, request, result) {
 		}
 	};
 }
-// src/host/typert.host.ts
 const TYPERT = {
 	package: PACKAGE_NAME,
 	face: "host",

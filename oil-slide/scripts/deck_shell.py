@@ -27,7 +27,7 @@ from typing import Any
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
-from _deck_contract import CANVAS_RESET, project_fragment, render_chrome, split_fragment_source
+from _deck_contract import CANVAS_RESET, ThemeError, validate_theme, project_fragment, render_chrome, split_fragment_source
 from reference_images import find_baked_reference_embeds
 
 CANVAS_PRESETS: dict[str, tuple[int, int, str]] = {
@@ -840,6 +840,7 @@ def assemble_deck_html(
     height: int | None = None,
     lang: str | None = None,
     include_player: bool = True,
+    _effective_tokens: dict[str, str] | None = None,
 ) -> str:
     """Assemble a complete self-contained HTML presentation from per-slide fragments.
 
@@ -899,6 +900,7 @@ def assemble_deck_html(
         )
 
     theme_cfg: dict[str, Any] = dict(theme or {})
+    validate_theme(theme_cfg)
     canvas_w, canvas_h, ratio_str = resolve_canvas_dimensions(
         ratio=ratio, width=width, height=height, theme=theme_cfg
     )
@@ -942,8 +944,23 @@ def assemble_deck_html(
 
     font_face_css, display_stack, body_stack, num_stack, mono_stack = _build_font_faces(font_style)
 
-    # Extra CSS tokens
-    extra_token_lines: list[str] = []
+    # Use the very same declarations for the assembled CSS and the JSON receipt.
+    root_tokens = {
+        "--font-display": display_stack,
+        "--font-serif": "'Fraunces', 'Noto Serif SC', 'BrandSerif', 'STSongti-SC-Bold', 'Songti SC', Georgia, serif",
+        "--font-editorial": "'Instrument Serif', 'ZhuqueFangsong', 'Noto Serif SC', Georgia, serif",
+        "--font-poster": "'Space Grotesk', 'Syne', 'AlimamaShuHei', 'AlibabaPuHuiTi3', sans-serif",
+        "--font-num": num_stack,
+        "--font-sans": body_stack,
+        "--font-mono": mono_stack,
+        "--bg": default_bg,
+        "--ink": default_ink,
+        "--ink-muted": default_ink_muted,
+        "--accent": default_accent,
+        "--surface": default_surface,
+        "--border": default_border,
+    }
+    token_lines = [f"      {key}: {value};" for key, value in root_tokens.items()]
     raw_tokens = theme_cfg.get("tokens")
     if isinstance(raw_tokens, dict):
         for k, v in raw_tokens.items():
@@ -952,8 +969,11 @@ def assemble_deck_html(
                 continue
             if not key.startswith("--"):
                 key = f"--{key}"
-            extra_token_lines.append(f"      {key}: {v};")
-    extra_tokens_block = ("\n" + "\n".join(extra_token_lines)) if extra_token_lines else ""
+            token_lines.append(f"      {key}: {v};")
+            root_tokens[key] = str(v).strip()
+    root_block = "\n".join(token_lines)
+    if _effective_tokens is not None:
+        _effective_tokens.update(root_tokens)
 
     header_cfg = theme_cfg.get("header") if not contract_v2 and isinstance(theme_cfg.get("header"), dict) else None
     # Scope shell geometry to its own DOM. Content can use ordinary class names
@@ -1061,19 +1081,7 @@ def assemble_deck_html(
 {font_face_css}
 
     :root {{
-      --font-display: {display_stack};
-      --font-serif: 'Fraunces', 'Noto Serif SC', 'BrandSerif', 'STSongti-SC-Bold', 'Songti SC', Georgia, serif;
-      --font-editorial: 'Instrument Serif', 'ZhuqueFangsong', 'Noto Serif SC', Georgia, serif;
-      --font-poster: 'Space Grotesk', 'Syne', 'AlimamaShuHei', 'AlibabaPuHuiTi3', sans-serif;
-      --font-num: {num_stack};
-      --font-sans: {body_stack};
-      --font-mono: {mono_stack};
-      --bg: {default_bg};
-      --ink: {default_ink};
-      --ink-muted: {default_ink_muted};
-      --accent: {default_accent};
-      --surface: {default_surface};
-      --border: {default_border};{extra_tokens_block}
+{root_block}
     }}
 
     *, *::before, *::after {{
@@ -1362,7 +1370,6 @@ def assemble_deck_html(
 
 def _offline_player(total_slides: int, canvas_w: int, canvas_h: int, contract_v2: bool) -> str:
     direct = ":scope > " if contract_v2 else ""
-    skip_chrome = "ch.dataset.oilOwned === 'chrome' || " if contract_v2 else ""
     return f"""
   <div class="deck-tapzones" id="deck-tapzones" aria-hidden="true">
     <div class="deck-tapzone deck-tapzone--prev" id="deck-tap-prev"></div>
@@ -1483,7 +1490,7 @@ def _offline_player(total_slides: int, canvas_w: int, canvas_h: int, contract_v2
         for (let i = 0; i < nodes.length; i++) {{
           const node = nodes[i];
           const id = (node.getAttribute('data-morph-id') || '').trim();
-          if (!id || map.has(id)) continue;
+          if (!id || map.has(id) || isSharedChrome(node)) continue;
           const cs = getComputedStyle(node);
           if (cs.display === 'none' || cs.visibility === 'hidden') continue;
           map.set(id, node);
@@ -1548,7 +1555,7 @@ def _offline_player(total_slides: int, canvas_w: int, canvas_h: int, contract_v2
         let container = slideEl;
         const direct = Array.from(slideEl.children).filter((ch) => {{
           const tag = ch.tagName.toUpperCase();
-          if ({skip_chrome}tag === 'HEADER' || ch.classList.contains('slide-header')) return false;
+          if (isSharedChrome(ch) || tag === 'HEADER' || ch.classList.contains('slide-header')) return false;
           if (tag === 'SCRIPT' || tag === 'STYLE') return false;
           if (isFullBleedBackdrop(ch)) return false;
           return true;
@@ -1562,7 +1569,7 @@ def _offline_player(total_slides: int, canvas_w: int, canvas_h: int, contract_v2
         }}
         const candidates = Array.from(container.children).filter((ch) => {{
           const tag = ch.tagName.toUpperCase();
-          if ({skip_chrome}tag === 'HEADER' || ch.classList.contains('slide-header')) return false;
+          if (isSharedChrome(ch) || tag === 'HEADER' || ch.classList.contains('slide-header')) return false;
           if (tag === 'SCRIPT' || tag === 'STYLE') return false;
           if (ch.getAttribute('data-anim') === 'none' || isClickStep(ch)) return false;
           if (isFullBleedBackdrop(ch)) return false;
@@ -1590,6 +1597,11 @@ def _offline_player(total_slides: int, canvas_w: int, canvas_h: int, contract_v2
         }});
       }}
 
+      function isSharedChrome(el) {{
+        const selector = '[data-oil-owned=chrome]';
+        return !!(el.closest(selector) || el.querySelector(selector));
+      }}
+
       function isClickStep(el) {{
         const trigger = el.getAttribute('data-anim-trigger') ?? el.getAttribute('data-trigger') ?? 'auto';
         return trigger.trim().toLowerCase() === 'click';
@@ -1603,7 +1615,7 @@ def _offline_player(total_slides: int, canvas_w: int, canvas_h: int, contract_v2
         }});
         if (!slideEl || revealAll || isMotionDisabled()) return;
         const rawClickEls = Array.from(slideEl.querySelectorAll('[data-anim-trigger], [data-trigger]')).filter(
-          (el) => isClickStep(el) && (el.getAttribute('data-anim') || 'float-up').trim().toLowerCase() !== 'none'
+          (el) => !isSharedChrome(el) && isClickStep(el) && (el.getAttribute('data-anim') || 'float-up').trim().toLowerCase() !== 'none'
         );
         if (!rawClickEls.length) return;
         const byOrder = new Map();
@@ -1646,7 +1658,7 @@ def _offline_player(total_slides: int, canvas_w: int, canvas_h: int, contract_v2
       function runSlideEntrances(slideEl, morphMatchedSet, baseDelayMs) {{
         if (!slideEl || isMotionDisabled() || typeof slideEl.animate !== 'function') return 0;
         const cfg = MOTION_PRESETS[getMotionPreset()];
-        const explicitAll = Array.from(slideEl.querySelectorAll('[data-anim]'));
+        const explicitAll = Array.from(slideEl.querySelectorAll('[data-anim]')).filter(el => !isSharedChrome(el));
         let items = [];
         if (explicitAll.length > 0) {{
           explicitAll.forEach((el, idx) => {{
@@ -1864,7 +1876,7 @@ def _offline_player(total_slides: int, canvas_w: int, canvas_h: int, contract_v2
           const nonMorphDelay = Math.round(plan.dur * 0.30);
           const nonMorphDur = Math.round(plan.dur * 0.54);
           Array.from(toSlide.children).forEach((ch) => {{
-            if ({skip_chrome}ch.classList.contains('slide-header') || ch.tagName.toUpperCase() === 'HEADER') return;
+            if (isSharedChrome(ch) || ch.classList.contains('slide-header') || ch.tagName.toUpperCase() === 'HEADER') return;
             if (ch.classList.contains('is-step-hidden')) return;
             if (morphMatchedSet.has(ch)) return;
             for (const m of morphMatchedSet) {{
@@ -2193,7 +2205,9 @@ def compose_deck_file(
         ratio=ratio, width=width, height=height, theme=theme
     )
     resolved_lang = resolve_deck_lang(slides, title=title, theme=theme, lang=lang)
+    effective_tokens: dict[str, str] = {}
     html_text = assemble_deck_html(
+        _effective_tokens=effective_tokens,
         slides=slides, theme=theme, title=title, ratio=ratio, width=width, height=height, lang=resolved_lang,
         include_player=include_player,
     )
@@ -2205,6 +2219,7 @@ def compose_deck_file(
         "slide_count": len(slides),
         "lang": resolved_lang,
         "canvas": {"width": canvas_w, "height": canvas_h, "ratio": ratio_str},
+        "effective_tokens": effective_tokens,
         "lines": len(html_text.splitlines()),
         "warnings": lint_deck_html(html_text, include_player=include_player),
     }
@@ -2391,4 +2406,13 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError) as exc:
+        error = {"ok": False, "code": "ASSEMBLY_FAILED", "error": str(exc)}
+        if isinstance(exc, ThemeError):
+            error.update(code="INVALID_THEME", path=exc.path, allowed_keys=exc.allowed_keys)
+        if "--json" in sys.argv:
+            print(json.dumps(error, ensure_ascii=False))
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1)

@@ -48,7 +48,7 @@ export function EmptyEasel({ brand, locale }: EmptyEaselProps) {
                 )}
                 <span className="os-easel-brand-name">Oil Slide</span>
               </div>
-              <span className="os-easel-ratio">16 : 9</span>
+              <span className="os-easel-ratio">16:9 · 3:4 · 9:16 · 1:1</span>
             </div>
 
             <div className="os-easel-copy">

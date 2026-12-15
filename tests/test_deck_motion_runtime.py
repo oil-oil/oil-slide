@@ -57,6 +57,20 @@ class TestDeckMotionRuntime(unittest.TestCase):
             };
         }""", slide)
 
+    def test_shared_chrome_skips_explicit_effects(self):
+        chrome = ('<div data-oil-owned="chrome" data-morph-id="brand" data-anim="fade">'
+                  '<b data-trigger="click" data-anim="fade">Logo</b></div>')
+        shell.compose_deck_file([{"html": chrome}, {"html": chrome + '<p data-anim="fade">Body</p>'}],
+                                self.index, theme={"contract": 2, "motion": "refined"})
+        self.page.goto(self.index.as_uri())
+        self.assertEqual(self.page.evaluate("""() => {
+            deckApi.goTo(2);
+            const shared = document.querySelector('.is-active [data-oil-owned]');
+            return [shared.getAnimations({subtree:true}).length, shared.querySelectorAll('.is-step-hidden').length,
+                    document.querySelectorAll('.deck-morph-underlay').length,
+                    document.querySelector('.is-active p').getAnimations().length];
+        }"""), [0, 0, 0, 1])
+
     def test_auto_glide(self):
         for preset, duration, dx, scale, ease in [
             ("refined", 380, 20, "", "cubic-bezier(0.22, 1, 0.36, 1)"),

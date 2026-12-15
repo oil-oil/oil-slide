@@ -60,13 +60,13 @@ export function parseSkillMarkdown(raw: string): ParsedFrontmatter {
 
 const DSH_PLUGIN_APPENDIX = `
 
-## DeepSeek Harness 插件工具与宿主适配（dsh-oil-slide）
+## DeepSeek Harness 工具
 
-- **反问工具映射**：需要前期澄清少量关键前提时，使用宿主原生 \`ask_user_question\` 工具结构化提问，无需长段文字追问。
-- **生图执行路径**：DSH 插件本身不内置专有生图工具；按 \`oil_slide_doctor\` 检测到的本机环境，通过终端执行 \`node <skillDir>/scripts/oiloil-image.mjs image ...\`（未登录时运行 \`node <skillDir>/scripts/oiloil-image.mjs login\`，或调用宿主自带/已安装的生图工具）产出阶段一 \`assets/reference/s1..sN.png\`；若未登录且无宿主生图工具，自动退回「仅提示词」交付。
-- **自动展开右侧预览栏（重要）**：每当生成或更新参考设计稿（如 \`s1.png\` / \`deck-2x2.png\`）、组装或更新 \`web/index.html\`、或导出 \`.pptx\` 后，**必须立即调用 \`oil_slide_open_preview\`**（传入 \`deckRelPath\` 和 \`tab: "reference"\` 或 \`"canvas"\`），自动展开并刷新右侧 Oil Slide 预览面板给用户查看。
-- 执行脚本前若不确定本机依赖，可调用 \`oil_slide_doctor\` 检查 Python 3.10+、Pillow、python-pptx、Playwright/Chromium 与生图凭据状态。
-- 需要将 \`web/index.html\` 编译为原生可编辑 \`.pptx\` 时，可直接调用 \`oil_slide_compile_pptx\`（支持 \`background: true\` 托管至后台任务，完成后会自动刷新右侧预览）。
+- 用 oil_slide_doctor 检查本机依赖。生图优先用宿主已有工具，随附 CLI 的登录状态仅作提示。
+- 新稿用 Contract 2。用 oil_slide_assemble 装配并查看 effective_tokens。组装失败即停，不消费旧索引。
+- oil_slide_verify 核验 HTML。分别看 verdict、delivery_ok、html.chrome_issues 和未执行项。需要原生文件时调用 oil_slide_compile_pptx，后台任务须等完成。
+- 调整页序用 oil_slide_manage_slides 并核对未绑定页码。填图先用 oil_slide_media_slot 的 list 获取槽位。单页编辑和动效保留 data-oil-owned="chrome"，共享项统一在主题中调整。
+- 插件写入成功后自动刷新。通过其他方式更新文件时用 oil_slide_open_preview 请求刷新，设计稿选 reference，画布选 canvas。
 `;
 
 export function createOilSlideSkillProvider(assets: ResolvedPluginAssets): SkillProvider {

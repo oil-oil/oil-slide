@@ -105,6 +105,8 @@
 }
 ```
 
+`contract: 2` 会拒绝未知主题键和共享元素键，报错给出字段路径与可用键。Logo 高度用 `h`。自定义变量放在 `tokens`，如 `{"tokens":{"soft":"#EEE"}}`。装配的 `effective_tokens` 显示根据实际首页和主题写入壳 `:root` 的变量值。品牌图无效时从 `brand_ref.py` 返回的同目录候选中核对后重新指定。裁切越界先核对 `requested_bbox` 与原图像素交集 `actual_crop_px`，确认需要截边才传 `--clamp`。
+
 单页分片 `web/slides/s02.html` 只写本页内容和元数据。
 
 ```html
@@ -147,7 +149,20 @@
    - **一镜到底（Morph）**：整套 10–15 页只在 **1–3 处核心转折**使用；在前后相邻两页的 **1–3 个锚点元素**（主视觉图、大号 KPI、核心卡片/短标题）上标记相同 `data-morph-id="hero-card"`，HTML 端执行零克隆 3 层 FLIP 平滑插值，PPTX 端自动生成 `!!hero-card` 命名配对与 `<p159:morph option="byObject"/>`（附 `<mc:Fallback><p:fade/></mc:Fallback>`）。**严禁**对长段正文段落加 `data-morph-id`。
    - **页内入场（`data-anim`）**：每页最多分 2–3 个语义层标记 `data-anim="fade|float-up|float-left|scale-in|wipe"` 与 `data-anim-order="1|2|3"`（默认随页自动错峰完播，对应 PPTX `withEffect`；仅在需要点击分步揭晓时加 `data-anim-trigger="click"`，独立 HTML 也兼容旧稿的 `data-trigger`）。`body.capture-mode`（`?slide=N`）自动禁用一切动效并直达终态，保证核验截图与 PPTX 提取零污染。
 
+### 删页与重排
+
+按当前物理页序从 1 计数。以下示例各自独立，删除至少保留一页，重排必须给全套页号且不得重复。范围错误返回 `INVALID_SCOPE`，文件保持原样。
+
+```bash
+<python> scripts/manage_slides.py --deck . --layer slides --action delete --slides 2,4 --json
+<python> scripts/manage_slides.py --deck . --layer draft --action reorder --order 3,1,2 --json
+```
+
+`draft` 只处理设计稿，删除页归档到 `assets/reference/_archive/`，刷新总览。`slides` 更新分片、备注和索引。检查 `page_numbers.projected` 的绑定数量，逐条核对 `unbound` 中疑似手写页码，清理 `orphaned_rules` 所计的失效选择器。两层各自独立，如需同序对照，分别调整并重新量测。完成后全量核验，再按需导出。
+
 ## 四、快速 HTML 核验 → 按需通用原生 PPTX（`html_to_pptx.py` + `verify_deck.py`）
+
+`verdict` 表示结构结论（`pass` / `fail` / `not_run`），交付还要看 `delivery_ok`、跳过和降级项。查看 `html.chrome_issues` 定位共享元素极差超过 2px（`CHROME_DRIFT`，右对齐看右缘）、物理页码不符（`PAGE_NUMBER_MISMATCH`）、页眉或折叠容器偏移（`NESTED_OFFSET`）、实测 Logo 锚点偏差超过 24px（`REF_ANCHOR_DRIFT`）及图形压字（`CHROME_TEXT_OCCLUSION`）。修改共享样式、主题或页序后全量核验。
 
 ### 1. 先跑快速 HTML 核验（`--skip-pptx`，约 3 秒）
 

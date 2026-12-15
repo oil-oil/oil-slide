@@ -15,6 +15,10 @@ const REQUIRED_SCRIPTS = [
   "measure_slide_layout.py",
   "prepare_plate.py",
   "verify_deck.py",
+  "manage_slides.py",
+  "fill_media_slot.py",
+  "_deck_contract.py",
+  "_chrome_checks.py",
 ] as const;
 
 interface PythonProbeOutput {
@@ -89,6 +93,7 @@ async function probePython(
     if (typeof parsed.version === "string") return parsed;
     return null;
   } catch {
+    signal?.throwIfAborted();
     return null;
   }
 }
@@ -110,6 +115,7 @@ export async function resolvePythonBinFast(
   assets: ResolvedPluginAssets,
   signal?: AbortSignal,
 ): Promise<string | null> {
+  signal?.throwIfAborted();
   const key = pythonCacheKey(assets);
   const now = Date.now();
   if (cachedFastPython !== null && cachedFastPython.key === key && cachedFastPython.expiresAt > now) {
@@ -131,7 +137,7 @@ export async function resolvePythonBinFast(
         return bin;
       }
     } catch {
-      // try next candidate
+      signal?.throwIfAborted();
     }
   }
   cachedFastPython = { key, bin: null, expiresAt: now + 15_000 };
@@ -143,6 +149,7 @@ export async function resolveBestPython(
   signal?: AbortSignal,
   options?: { forceRefresh?: boolean },
 ): Promise<{ bin: string; probe: PythonProbeOutput } | null> {
+  signal?.throwIfAborted();
   const key = pythonCacheKey(assets);
   const now = Date.now();
   if (
@@ -163,7 +170,7 @@ export async function resolveBestPython(
       cachedBestPython = { key, value: result, expiresAt: now + 60_000 };
       return result;
     }
-    if (fallback === null) {
+    if (isPy310 && (fallback === null || (probe.pillow && !fallback.probe.pillow))) {
       fallback = { bin, probe };
     }
   }

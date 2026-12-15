@@ -306,3 +306,45 @@ def render_chrome(chrome: dict, slide: dict, n: int, total: int, canvas_w: int) 
         else:
             nodes.append(f'<div {attrs}>{html.escape(text)}</div>')
     return "".join(f"\n        {node}" for node in nodes)
+
+
+_THEME_KEYS = {
+    "contract", "title", "lang", "canvas", "ratio", "aspect_ratio", "width", "height", "size",
+    "font_style", "motion", "bg", "bg_image", "polarity", "ink", "ink_muted", "accent",
+    "surface", "border", "global_css", "tokens", "chrome", "header", "type_scale", "weights",
+}
+_LABEL_KEYS = {"x", "y", "anchor", "font", "size", "weight", "color"}
+_CHROME_KEYS = {
+    "logo": {"src", "x", "y", "h", "alpha_bounds", "source_px"},
+    "tag": _LABEL_KEYS,
+    "page": _LABEL_KEYS | {"format"},
+    "source": _LABEL_KEYS,
+}
+
+
+class ThemeError(ValueError):
+    def __init__(self, path, allowed, reason="Unknown key"):
+        self.path = path
+        self.allowed_keys = sorted(allowed)
+        super().__init__(f"{reason} at {path}. Allowed keys: {', '.join(self.allowed_keys)}")
+
+
+def validate_theme(theme: dict) -> None:
+    """Keep legacy reading permissive. Check even disabled/unused v2 roles."""
+    if theme.get("contract") != 2:
+        return
+
+    def check(value, path, allowed):
+        if not isinstance(value, dict):
+            raise ThemeError(path, allowed, "Expected an object")
+        for key in value:
+            if key not in allowed:
+                raise ThemeError(f"{path}.{key}", allowed)
+
+    check(theme, "theme", _THEME_KEYS)
+    chrome = theme.get("chrome", {})
+    check(chrome, "theme.chrome", _CHROME_KEYS)
+    for role, config in chrome.items():
+        check(config, f"theme.chrome.{role}", _CHROME_KEYS[role])
+    if not isinstance(theme.get("tokens", {}), dict):
+        raise ValueError("theme.tokens must be an object of CSS custom properties")

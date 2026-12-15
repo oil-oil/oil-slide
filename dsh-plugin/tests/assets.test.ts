@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -33,6 +33,26 @@ describe("single-source asset resolution & sync-assets.mjs", () => {
     const brand = await loadBrandAssets(assets.brandDir);
     expect(brand.markDataUrl.startsWith("data:image/png;base64,")).toBe(true);
     expect(brand.emptyDeckCobaltDataUrl.startsWith("data:image/webp;base64,")).toBe(true);
+  });
+
+  it("keeps the previous bundle on invalid source trees and refuses unrelated destinations", async () => {
+    const mono = resolvePluginAssets();
+    const script = join(mono.pluginRoot, "scripts", "sync-assets.mjs");
+    const root = await mkdtemp(join(tmpdir(), "oil-sync-fail-"));
+    tempDirs.push(root);
+    const source = join(root, "oil-slide");
+    const out = join(root, "bundled-assets");
+    await cp(mono.skillDir, source, { recursive: true });
+    await mkdir(join(out, "skill"), { recursive: true });
+    const marker = join(out, "skill", "existing");
+    await writeFile(marker, "original");
+    const sync = (path: string) => execFileAsync(process.execPath, [script, "--repo-root", root, "--out", path]);
+    await expect(sync(source)).rejects.toThrow(/non-bundle/);
+    await expect(sync(join(source, "dist"))).rejects.toThrow(/overlaps/);
+    await symlink(join(source, "SKILL.md"), join(source, "linked-file"));
+    await expect(sync(out)).rejects.toThrow(/linked asset/);
+    expect(existsSync(marker)).toBe(true);
+    expect(existsSync(join(source, "SKILL.md"))).toBe(true);
   });
 
   it("packages self-contained bundled-assets in an isolated temp directory", async () => {
@@ -72,5 +92,28 @@ describe("single-source asset resolution & sync-assets.mjs", () => {
     expect(bundled.mode).toBe("bundled");
     expect(bundled.skillDir).toBe(skillDir);
     expect(bundled.brandDir).toBe(brandDir);
+  });
+});
+
+describe("committed plugin distribution", () => {
+  it("has three portable entrypoints without local filesystem module IDs", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const root = resolvePluginAssets().pluginRoot;
+    for (const name of ["index", "client", "typert.host"]) {
+      const code = await readFile(join(root, "lib", name+".js"), "utf8");
+      expect(code.length).toBeGreaterThan(1000);
+      expect(code).not.toContain(root);
+      expect(code).not.toMatch(/\/(?:Users|tmp|home|private\/var|var\/folders)\/|\.pnpm\/|file:\/\/\//);
+    }
+  });
+
+  it("ships the same CLI implementations that development mode uses", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const mono = resolvePluginAssets(), packaged = resolvePluginAssets({ preferBundled: true });
+    for (const name of ["_deck_contract.py", "_chrome_checks.py", "manage_slides.py", "verify_deck.py",
+      "deck_shell.py", "brand_ref.py", "crop_asset.py", "fill_media_slot.py"]) {
+      const source = await readFile(join(mono.scriptsDir, name));
+      expect((await readFile(join(packaged.scriptsDir, name))).equals(source)).toBe(true);
+    }
   });
 });

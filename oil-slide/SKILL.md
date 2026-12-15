@@ -132,7 +132,7 @@ metadata:
 
 按本次核验报告决定下一步，具体修法见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)。
 
-- **硬错误**。若 `structural_ok` 或 `delivery_ok` 为假，先修复再复验，仍失败就报告阻塞。遇到 `pptx-missing-image` 时检查对应页图片路径与尺寸，再重新编译。
+- **硬错误**。`verdict` 为 `not_run` 时先补跑核验，为 `fail` 时查看结构错误。若 `structural_ok` 或 `delivery_ok` 为假，先修复再复验，仍失败就报告阻塞。遇到 `pptx-missing-image` 时检查对应页图片路径与尺寸，再重新编译。
 - **软建议**。`soft_issues` 结合原稿判断，确需修改时集中修一轮，不为同一软建议反复重画。`verification_ok` 与退出码沿用严格口径，还原偏差也会报失败。
 - **核验范围**。说明 `skipped_checks` 中的未执行项与 `degraded_checks` 中的降级项。仅查看本次实际生成的对照图，缺图时不得声称已做视觉核验。
 
@@ -149,14 +149,20 @@ metadata:
 | [asset_sheet.py](scripts/asset_sheet.py) | 图生图素材：生成物件网格提示词（`prompt`）并切为透明 PNG（`slice`） |
 | [crop_asset.py](scripts/crop_asset.py) | 本地坐标裁切（仅限照片/截图/地图；返回 `bleed_edges`/`anchor_css`） |
 
-### 还原、核验、导出与工作区连接
+### 还原、结构调整、核验与原生导出
 
 | 脚本 | 用途 |
 | --- | --- |
 | [measure_slide_layout.py](scripts/measure_slide_layout.py) | 吸色、底图纹理判定与画布像素坐标骨架量测（16:9 / 3:4 / 9:16 / 1:1） |
 | [deck_shell.py](scripts/deck_shell.py) | 确定性组装无缝 HTML 舞台（16:9 / 3:4 / 9:16 / 1:1） |
+| [manage_slides.py](scripts/manage_slides.py) | 删页用 `--deck . --layer slides --action delete --slides 2 --json`，重排用 `--action reorder --order 3,1,2`。设计稿选 `--layer draft` |
 | [html_to_pptx.py](scripts/html_to_pptx.py) | HTML→原生 `.pptx` 编译器（0.5 pt/px，自动设尺寸、锁定 `<p:bg>` 并写入演讲者备注） |
 | [verify_deck.py](scripts/verify_deck.py) | `--skip-pptx` 快速 HTML 核验、`--slides` 增量核验与 HTML/PPTX 对比 |
+
+### 填图、图片导出与本地连接
+
+| 脚本 | 用途 |
+| --- | --- |
 | [fill_media_slot.py](scripts/fill_media_slot.py) | 本地槽位填图 CLI 与 `--serve` 交互画布（点击/拖入/`⌘V` 粘贴与一键重编 `.pptx`） |
 | [export_images.py](scripts/export_images.py) | 校验画幅与分辨率，导出 `dist/images/01..NN.png` 与 `dist/images.zip` |
 | [render_gradient.py](scripts/render_gradient.py) | 无色带平滑渐变底图生成（可选） |

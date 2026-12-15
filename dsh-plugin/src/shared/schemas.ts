@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const emptyRequestSchema = z.object({});
+export const emptyRequestSchema = z.strictObject({});
 
 export const brandAssetsResultSchema = z.object({
   markDataUrl: z.string(),
@@ -34,7 +34,7 @@ export const deckSummarySchema = z.object({
   updatedAt: z.string(),
 });
 
-export const scanDecksRequestSchema = z.object({
+export const scanDecksRequestSchema = z.strictObject({
   workspaceRoot: z.string().optional(),
 });
 
@@ -43,7 +43,7 @@ export const scanDecksResultSchema = z.object({
   decks: z.array(deckSummarySchema),
 });
 
-export const deckHtmlPreviewRequestSchema = z.object({
+export const deckHtmlPreviewRequestSchema = z.strictObject({
   workspaceRoot: z.string().optional(),
   deckRelPath: z.string(),
 });
@@ -57,7 +57,7 @@ export const deckHtmlPreviewResultSchema = z.object({
   error: z.string().optional(),
 });
 
-export const workspaceImageRequestSchema = z.object({
+export const workspaceImageRequestSchema = z.strictObject({
   workspaceRoot: z.string().optional(),
   relPath: z.string().min(1),
   maxWidth: z.number().int().min(64).max(4096).optional(),
@@ -72,10 +72,10 @@ export const workspaceImageResultSchema = z.object({
   error: z.string().optional(),
 });
 
-export const compileDeckPptxRequestSchema = z.object({
+export const compileDeckPptxRequestSchema = z.strictObject({
   workspaceRoot: z.string().optional(),
   deckRelPath: z.string(),
-  outRelPath: z.string().optional(),
+  outRelPath: z.string().trim().regex(/\.pptx$/i).optional(),
 });
 
 export const compileDeckPptxResultSchema = z.object({
@@ -85,12 +85,13 @@ export const compileDeckPptxResultSchema = z.object({
   outPath: z.string(),
   pptxRelPath: z.string(),
   durationMs: z.number(),
+  exitCode: z.int().nullable().optional(),
   stdout: z.string(),
   stderr: z.string(),
   error: z.string().optional(),
 });
 
-export const doctorRequestSchema = z.object({
+export const doctorRequestSchema = z.strictObject({
   workspaceRoot: z.string().optional(),
 });
 
@@ -110,7 +111,7 @@ export const previewSignalSchema = z.object({
   emittedAt: z.string(),
 });
 
-export const waitPreviewSignalRequestSchema = z.object({
+export const waitPreviewSignalRequestSchema = z.strictObject({
   afterSeq: z.number().int().min(-1),
   timeoutMs: z.number().int().min(100).max(30000).optional(),
 });

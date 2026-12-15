@@ -9,6 +9,7 @@ import {
   resolvePluginAssets,
   type ResolvedPluginAssets,
 } from "./assets.ts";
+import { withDeckAccess } from "./deckAccess.ts";
 import { compileDeckToPptx, maybeRebuildIndexFromSlides } from "./compiler.ts";
 import {
   assertAbsoluteWorkspace,
@@ -173,30 +174,13 @@ export class OilSlideService extends TypertRemoteService {
     deckRelPath: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    try {
-      const root = assertAbsoluteWorkspace(workspaceRoot);
-      const realRoot = await realpath(root);
-      const normalizedDeckRel = deckRelPath.trim() === "" ? "." : deckRelPath.trim();
-      const deckAbs =
-        normalizedDeckRel === "."
-          ? realRoot
-          : await resolveConfinedWorkspacePath(realRoot, normalizedDeckRel);
-      const htmlRel =
-        normalizedDeckRel === "."
-          ? "web/index.html"
-          : `${normalizedDeckRel.replace(/\/+$/, "")}/web/index.html`;
-      const htmlAbs = await resolveConfinedWorkspacePath(realRoot, htmlRel);
-      await maybeRebuildIndexFromSlides({
-        pythonBin: () => resolvePythonBinFast(this.assets, signal),
-        scriptsDir: this.assets.scriptsDir,
-        deckAbs,
-        htmlAbs,
-        workspaceRoot: realRoot,
-        signal,
-      });
-    } catch {
-      // Best-effort refresh before preview/export; fall back to existing web/index.html on error
-    }
+    const root = await realpath(assertAbsoluteWorkspace(workspaceRoot));
+    const deckAbs = await resolveConfinedWorkspacePath(root, deckRelPath.trim() || ".");
+    const htmlAbs = await resolveConfinedWorkspacePath(deckAbs, "web/index.html");
+    await maybeRebuildIndexFromSlides({
+      pythonBin: () => resolvePythonBinFast(this.assets, signal),
+      scriptsDir: this.assets.scriptsDir, deckAbs, htmlAbs, workspaceRoot: root, signal,
+    });
   }
 
   async getDeckHtmlPreview(
@@ -214,10 +198,10 @@ export class OilSlideService extends TypertRemoteService {
         error: "No workspaceRoot available",
       };
     }
-    await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
-    return readDeckHtmlPreview(workspaceRoot, request.deckRelPath, {
-      assets: this.assets,
-      signal,
+    const deck = await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || ".");
+    return withDeckAccess(deck, signal, async () => {
+      await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
+      return readDeckHtmlPreview(workspaceRoot, request.deckRelPath, { assets: this.assets, signal });
     });
   }
 
@@ -236,10 +220,10 @@ export class OilSlideService extends TypertRemoteService {
         error: "No workspaceRoot available",
       };
     }
-    await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
-    return readStandaloneDeckHtml(workspaceRoot, request.deckRelPath, {
-      assets: this.assets,
-      signal,
+    const deck = await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || ".");
+    return withDeckAccess(deck, signal, async () => {
+      await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
+      return readStandaloneDeckHtml(workspaceRoot, request.deckRelPath, { assets: this.assets, signal });
     });
   }
 
@@ -273,13 +257,14 @@ export class OilSlideService extends TypertRemoteService {
     if (workspaceRoot === null) {
       throw new Error("No workspaceRoot available for compiling PPTX.");
     }
-    return compileDeckToPptx({
+    const deck = await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || ".");
+    return withDeckAccess(deck, signal, () => compileDeckToPptx({
       assets: this.assets,
       workspaceRoot,
       deckRelPath: request.deckRelPath,
       outRelPath: request.outRelPath,
       signal,
-    });
+    }));
   }
 
   async runDoctor(

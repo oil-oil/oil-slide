@@ -184,33 +184,32 @@ export function OilSlideTab({
 
   useEffect(() => {
     void refreshDecks(false);
+    return () => { scanReqIdRef.current++; };
   }, [refreshDecks, remoteReadyTick]);
 
   // React to Host oil_slide_open_preview / compile_pptx notifications
-  const lastHandledSignalSeqRef = useRef<number>(0);
+  const lastHandledSignal = useRef<PreviewSignal | null>(null);
   useEffect(() => {
-    if (!previewSignal || previewSignal.seq <= lastHandledSignalSeqRef.current) return;
+    if (!previewSignal || previewSignal === lastHandledSignal.current) return;
     const normalizeWs = (p: string | null | undefined) =>
       p ? p.replace(/\\/g, "/").replace(/\/+$/, "") : null;
     const signalWs = normalizeWs(previewSignal.workspaceRoot);
     const localWs = normalizeWs(workspaceRoot ?? resolvedWorkspace);
-    if (signalWs !== null && localWs !== null && signalWs !== localWs) {
+    if (signalWs !== null && signalWs !== localWs) {
       return;
     }
-    lastHandledSignalSeqRef.current = previewSignal.seq;
+    lastHandledSignal.current = previewSignal;
     void (async () => {
       const freshDecks = await refreshDecks(true);
+      if (!freshDecks || lastHandledSignal.current !== previewSignal) return;
+      setCompareDraft(false);
+      setIsFullscreen(false);
       if (previewSignal.tab === "canvas" || previewSignal.tab === "reference") {
         setActiveTab(previewSignal.tab);
       }
-      if (previewSignal.deckRelPath && freshDecks !== null) {
+      if (previewSignal.deckRelPath) {
         const targetRel = previewSignal.deckRelPath.replace(/\\/g, "/").replace(/^\.\/+/, "");
-        const matched = freshDecks.find(
-          (d) =>
-            d.relPath === targetRel ||
-            d.relPath.endsWith(`/${targetRel}`) ||
-            d.name === targetRel,
-        );
+        const matched = freshDecks.find(d => d.relPath === targetRel);
         if (matched) {
           setSelectedDeckId(matched.id);
         }
@@ -230,6 +229,10 @@ export function OilSlideTab({
     if (decks.length === 0) return null;
     return decks.find((d) => d.id === selectedDeckId) ?? decks[0] ?? null;
   }, [decks, selectedDeckId]);
+
+  const draftVersion = useMemo(() => JSON.stringify([activeDeck?.id, activeDeck?.overview?.mtimeMs,
+    activeDeck?.slides.map(s => [s.relPath, s.mtimeMs]), activeDeck?.exploreSlides.map(s => [s.relPath, s.mtimeMs])]),
+    [activeDeck]);
 
   // Reset cached slide count when deck changes
   useEffect(() => {
@@ -317,8 +320,8 @@ export function OilSlideTab({
   const handleExportPptx = async () => {
     if (activeDeck === null || compiling) return;
 
-    // If PPTX exists and is fresh (or no HTML source to recompile), open directly in DSH preview
-    if (activeDeck.pptxRelPath !== null && (!activeDeck.pptxStale || !hasHtml)) {
+    // A stale scan cannot prove that the source still matches an existing export.
+    if (activeDeck.pptxRelPath !== null && !hasHtml) {
       const opened = openResourceFile(activeDeck.pptxRelPath);
       showToast(
         opened
@@ -361,7 +364,7 @@ export function OilSlideTab({
 
   const exportPptxLabel = compiling
     ? tUi(locale, "exportingPptx")
-    : activeDeck?.pptxRelPath !== null && !activeDeck?.pptxStale
+    : activeDeck?.pptxRelPath !== null && !hasHtml
       ? tUi(locale, "openPptx")
       : tUi(locale, "exportPptx");
 
@@ -570,7 +573,7 @@ export function OilSlideTab({
                   face={face}
                   locale={locale}
                   deck={activeDeck}
-                  workspaceRoot={workspaceRoot}
+                  workspaceRoot={workspaceRoot ?? resolvedWorkspace ?? undefined}
                   refreshNonce={refreshNonce}
                   isActive={activeTab === "canvas"}
                   compareDraft={compareDraft}
@@ -589,10 +592,11 @@ export function OilSlideTab({
                 aria-hidden={activeTab === "canvas" && hasHtml}
               >
                 <ReferenceGallery
+                  key={draftVersion}
                   face={face}
                   locale={locale}
                   deck={activeDeck}
-                  workspaceRoot={workspaceRoot}
+                  workspaceRoot={workspaceRoot ?? resolvedWorkspace ?? undefined}
                   isActive={activeTab === "reference" || !hasHtml}
                   fullscreenTrigger={refFullscreenTrigger}
                   onRequestRedraw={(slide, pageNum) => void handleEditSlidePrompt(pageNum, slide)}
@@ -604,7 +608,7 @@ export function OilSlideTab({
         )}
       </div>
 
-      {/* Subtle floating pill toast matching Studio */}
+      {/* Keep long CLI diagnostics readable in narrow sidebars. */}
       {toast !== null && (
         <div className="os-toast" role="status" data-testid="oil-slide-toast">
           {toast}
