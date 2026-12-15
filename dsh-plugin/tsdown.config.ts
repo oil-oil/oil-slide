@@ -8,6 +8,24 @@ const PROJECT_ROOT = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ID = "dsh-oil-slide";
 const CSS_PREFIX = "\0dsh-oil-slide-css:";
 const CSS_SUFFIX = ".mjs";
+const REGISTRY = "virtual:oil-slide-css-registry";
+
+// Never emit module-ID comments: linked/global pnpm stores have machine-specific roots.
+const reproducible = {
+  cwd: PROJECT_ROOT,
+  sourcemap: false,
+  inputOptions: { experimental: { attachDebugInfo: "none" as const } },
+};
+function rejectLocalPaths() {
+  return {
+    name: "oil-slide-no-build-paths",
+    renderChunk(code: string) {
+      if (code.includes(PROJECT_ROOT) || /\/(?:Users|tmp|home|var\/folders|private\/var)\/|[A-Za-z]:\\+Users\\+/.test(code)) {
+        throw new Error("Local build path in plugin bundle");
+      }
+    },
+  };
+}
 
 const CLIENT_EXTERNALS = [
   "react",
@@ -28,6 +46,7 @@ function inlineCssPlugin() {
   return {
     name: "dsh-oil-slide-inline-css",
     resolveId(source: string, importer?: string) {
+      if (source === REGISTRY) return resolve(PROJECT_ROOT, "src/client/pluginCss.ts");
       if (!source.endsWith(".css")) return null;
       const file =
         importer === undefined ? source : resolve(dirname(importer), source);
@@ -41,9 +60,8 @@ function inlineCssPlugin() {
       );
       const css = await readFile(file, "utf8");
       const tagId = `${PLUGIN_ID}/${basename(file)}`;
-      const registry = resolve(PROJECT_ROOT, "src/client/pluginCss.ts");
       return [
-        `import { registerPluginCss } from ${JSON.stringify(registry)};`,
+        `import { registerPluginCss } from ${JSON.stringify(REGISTRY)};`,
         `registerPluginCss(${JSON.stringify(tagId)}, ${JSON.stringify(css)});`,
         "export default {};",
       ].join("\n");
@@ -53,28 +71,33 @@ function inlineCssPlugin() {
 
 export default defineConfig([
   {
+    ...reproducible,
     name: `${PLUGIN_ID}/host`,
     entry: { index: "src/host/index.ts" },
     outDir: "lib",
     format: "esm",
     platform: "node",
+    plugins: [rejectLocalPaths()],
     target: "es2024",
     fixedExtension: false,
     dts: false,
     clean: false,
   },
   {
+    ...reproducible,
     name: `${PLUGIN_ID}/typert`,
     entry: { "typert.host": "src/host/typert.host.ts" },
     outDir: "lib",
     format: "esm",
     platform: "node",
+    plugins: [rejectLocalPaths()],
     target: "es2024",
     fixedExtension: false,
     dts: false,
     clean: false,
   },
   {
+    ...reproducible,
     name: `${PLUGIN_ID}/client`,
     entry: { client: "src/client/index.tsx" },
     outDir: "lib",
@@ -83,7 +106,6 @@ export default defineConfig([
     target: "es2022",
     fixedExtension: false,
     dts: false,
-    sourcemap: false,
     clean: false,
     deps: {
       neverBundle: [...CLIENT_EXTERNALS],
@@ -93,7 +115,7 @@ export default defineConfig([
           : true,
       onlyBundle: false,
     },
-    plugins: [inlineCssPlugin()],
+    plugins: [inlineCssPlugin(), rejectLocalPaths()],
     outputOptions: {
       entryFileNames: "client.js",
       banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(PLUGIN_ID)}, factory: (require) => {`,

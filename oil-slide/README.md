@@ -31,7 +31,7 @@ playwright install chromium
 
 ## 随附脚本清单
 
-与 [`SKILL.md`](SKILL.md) 保持一致，共 9 个本地确定性脚本：
+与 [`SKILL.md`](SKILL.md) 保持一致，常用脚本如下：
 
 | 脚本 | 用途 |
 | --- | --- |
@@ -42,6 +42,7 @@ playwright install chromium
 | [`scripts/prepare_plate.py`](scripts/prepare_plate.py) | 压缩 >2 MiB 参考图（`prepare-ref`）、提取无构图色卡（`style-swatch`）与拼总览图（`stitch`） |
 | [`scripts/measure_slide_layout.py`](scripts/measure_slide_layout.py) | 吸色、底图纹理判定与 `1920×1080` 坐标骨架量测 |
 | [`scripts/deck_shell.py`](scripts/deck_shell.py) | 确定性组装无缝 `1920×1080` HTML 舞台 |
+| [`scripts/manage_slides.py`](scripts/manage_slides.py) | 按物理页序删除或重排分片与备注，或单独调整设计稿 |
 | [`scripts/html_to_pptx.py`](scripts/html_to_pptx.py) | 通用 HTML→原生 `.pptx` 编译器（锁定 `<p:bg>`、原生表格/虚线、自动转码 WEBP） |
 | [`scripts/render_gradient.py`](scripts/render_gradient.py) | 无色带平滑渐变底图生成（可选） |
 | [`scripts/verify_deck.py`](scripts/verify_deck.py) | `--skip-pptx` 快速 HTML 核验与 HTML/PPTX 双端并排对比 |

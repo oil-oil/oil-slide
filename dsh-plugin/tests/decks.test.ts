@@ -476,3 +476,38 @@ im.save(${JSON.stringify(pngAbs)}, format="PNG")`,
     expect(webpHtml.html.length).toBeLessThan(rawHtml.html.length);
   });
 });
+
+it("inlines DOM image attributes and CSS only, preserving code text and retrying late resources", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oil-markup-"));
+  tempDirs.push(root);
+  const web = join(root, "web");
+  await mkdir(join(web, "css"), { recursive: true });
+  await writeFile(join(web, "index.html"), `<!doctype html>
+    <link href = css/paper.css rel = stylesheet>
+    <style>.banner{background:url(mark.png)}</style>
+    <section class=slide>
+      <code>src="mark.png" url(mark.png)</code>
+      <script>window.example = 'src="mark.png" url(mark.png)'</script>
+      <img src = "mark.png"><img src=mark.png><img src="mark.png">
+      <div style="background:url(mark.png)" data-example='src="mark.png"'></div>
+      <svg><image xlink:href = "mark.png" /></svg>
+    </section>`);
+  const missing = await readDeckHtmlPreview(root, ".");
+  expect(missing.html).not.toContain("data:image/");
+  expect(missing.html).toContain('<code>src="mark.png" url(mark.png)</code>');
+  await writeFile(join(web, "mark.png"), TINY_PNG);
+  await writeFile(join(web, "css/paper.css"), '.paper{background:url(texture.png)}');
+  expect((await readDeckHtmlPreview(root, ".")).html.match(/data:image\/png/g)).toHaveLength(6);
+  await writeFile(join(web, "css/texture.png"), TINY_PNG);
+  for (const read of [readDeckHtmlPreview, readStandaloneDeckHtml]) {
+    const { html } = await read(root, ".");
+    expect(html.match(/<img src="data:image\/png;base64,/g)).toHaveLength(3);
+    expect(html.match(/data:image\/png/g)).toHaveLength(7);
+    expect(html).toContain('xlink:href="data:image/png;base64,');
+    expect(html).toContain('<code>src="mark.png" url(mark.png)</code>');
+    expect(html).toContain('data-example="src=&quot;mark.png&quot;"');
+    expect(html.includes("window.example = 'src=\"mark.png\" url(mark.png)'")).toBe(read === readStandaloneDeckHtml);
+  }
+  await rm(join(web, "mark.png"));
+  expect((await readDeckHtmlPreview(root, ".")).html.match(/data:image\/png/g)).toHaveLength(1);
+});

@@ -99,12 +99,15 @@ class SlotRecord:
 def resolve_deck_paths(deck_or_html: str | Path) -> tuple[Path, Path]:
     """Resolve (deck_dir, html_path) from either a deck directory or an HTML file."""
     target = Path(deck_or_html).expanduser().resolve()
+    from _slide_transaction import recover, recover_web
     if target.is_dir():
+        recover(target)
         candidates = [target / "web" / "index.html", target / "index.html"]
         for cand in candidates:
             if cand.is_file():
                 return target, cand
         raise SlotError(f"Could not find web/index.html or index.html in {target}", 404)
+    recover_web(target)
     if target.is_file():
         deck_dir = target.parent.parent if target.parent.name == "web" else target.parent
         return deck_dir, target
@@ -259,6 +262,14 @@ class _SlideSlotParser(HTMLParser):
         self.canvas_height: int = 1080
         self.ratio: str = "16:9"
 
+    def _protected(self, attrs):
+        if attrs.get("data-oil-owned") == "chrome":
+            # Replacing an encompassing slot would delete its protected child.
+            for frame in self.stack:
+                frame["is_slot"] = False
+            return True
+        return any(frame["attrs_dict"].get("data-oil-owned") == "chrome" for frame in self.stack)
+
     def _is_slide_element(self, tag: str, attrs_dict: dict[str, str | None]) -> bool:
         if self.current_slide is not None:
             return False
@@ -301,7 +312,7 @@ class _SlideSlotParser(HTMLParser):
             self.current_slide = slide_num
             self.slides.append(slide_num)
 
-        is_slot = "data-media-slot" in attrs_dict
+        is_slot = not self._protected(attrs_dict) and "data-media-slot" in attrs_dict
         slot_num: int | None = None
         if is_slot:
             effective_slide = self.current_slide if self.current_slide is not None else 1
@@ -327,7 +338,7 @@ class _SlideSlotParser(HTMLParser):
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
         attrs_dict = {k.lower(): v for k, v in attrs}
-        if "data-media-slot" not in attrs_dict:
+        if self._protected(attrs_dict) or "data-media-slot" not in attrs_dict:
             return
         start_idx = _offset_from_pos(self.line_starts, self.getpos())
         raw_start = self.get_starttag_text() or ""
@@ -447,7 +458,12 @@ def parse_deck_slots_with_meta(html_text: str) -> tuple[list[int], list[SlotReco
         "canvas_width": parser.canvas_width,
         "canvas_height": parser.canvas_height,
     }
-    return slides, parser.slots, meta
+    # Protected wrappers can be discovered only after seeing their children.
+    slots = sorted(parser.slots, key=lambda s: s.open_start)
+    counts = {}
+    for slot in slots:
+        counts[slot.slide] = slot.slot = counts.get(slot.slide, 0) + 1
+    return slides, slots, meta
 
 
 def parse_deck_slots(html_text: str) -> tuple[list[int], list[SlotRecord]]:
@@ -1219,7 +1235,12 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
       return ds ? Number(ds) === slideNum : (i + 1 === slideNum);
     });
     if (!slideEl) slideEl = doc;
-    return Array.from(slideEl.querySelectorAll('[data-media-slot]'));
+    return Array.from(slideEl.querySelectorAll('[data-media-slot]')).filter(isEditableSlot);
+  }
+
+  function isEditableSlot(el) {
+    const shared = '[data-oil-owned="chrome"]';
+    return !el.closest(shared) && !el.querySelector(shared);
   }
 
   function getSlotElement(slide, slot) {
@@ -1237,6 +1258,7 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
     const doc = deckFrame.contentDocument;
     if (!doc) return;
     doc.querySelectorAll('[data-media-slot]').forEach(el => {
+      if (!isEditableSlot(el)) return;
       el.classList.remove('oil-filler-selected', 'oil-filler-cover-drag');
     });
     if (!selectedSlot || selectedSlot.slide !== currentSlide) {
@@ -1482,6 +1504,7 @@ EDITOR_HTML_TEMPLATE = """<!DOCTYPE html>
       if (!file) return;
       const slotEl = e.target && e.target.closest ? e.target.closest('[data-media-slot]') : null;
       if (slotEl) {
+        if (!isEditableSlot(slotEl)) return;
         const sNum = Number(slotEl.dataset.oilFillerSlide);
         const kNum = Number(slotEl.dataset.oilFillerSlot);
         if (sNum && kNum) {

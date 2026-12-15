@@ -1,4 +1,5 @@
 import type { Context } from "@deepseek-ai/cordis";
+import { z } from "zod";
 import Schema from "@deepseek-ai/schemastery";
 
 import { resolvePluginAssets } from "./assets.ts";
@@ -19,7 +20,8 @@ export type { OilSlideConfig as ConfigType };
 
 export function apply(ctx: Context, config: OilSlideConfig = {}): void {
   const assets = resolvePluginAssets();
-  const service = new OilSlideService(ctx, config, assets);
+  const settings = z.strictObject({ defaultWorkspaceRoot: z.string().trim().min(1).optional() }).parse(config);
+  const service = new OilSlideService(ctx, settings, assets);
 
   ctx.inject(["skills"], (skillsCtx) => {
     registerOilSlideSkill(skillsCtx as never, assets);

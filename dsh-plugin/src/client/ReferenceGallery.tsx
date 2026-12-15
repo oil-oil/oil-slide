@@ -58,6 +58,7 @@ export function ReferenceGallery({
   const fetchedRef = useRef<Set<string>>(new Set());
   const fetchedFullRef = useRef<Set<string>>(new Set());
 
+  const lastTrigger = useRef(fullscreenTrigger);
   const slides = deck.slides;
   const exploreSlides = deck.exploreSlides ?? [];
   const overview = deck.overview;
@@ -71,9 +72,10 @@ export function ReferenceGallery({
   useEffect(() => {
     if (
       isActive &&
-      fullscreenTrigger > 0 &&
+      fullscreenTrigger > lastTrigger.current &&
       (slides.length > 0 || exploreSlides.length > 0 || overview !== null)
     ) {
+      lastTrigger.current = fullscreenTrigger;
       setLightboxIdx((cur) => (cur === null ? 0 : cur));
     }
   }, [isActive, fullscreenTrigger, slides.length, exploreSlides.length, overview]);
@@ -89,6 +91,7 @@ export function ReferenceGallery({
 
   // Tier 1: fast 720w WebP thumbnails (~23 KB each) for grid cards
   useEffect(() => {
+    if (!isActive) return;
     let cancelled = false;
     const allItems: DeckSlideInfo[] = [
       ...slides,
@@ -148,7 +151,7 @@ export function ReferenceGallery({
     return () => {
       cancelled = true;
     };
-  }, [face, slides, exploreSlides, overview, workspaceRoot]);
+  }, [face, slides, exploreSlides, overview, workspaceRoot, isActive]);
 
   const lightboxItems = useMemo<Array<LightboxItem & { mtimeMs: number }>>(() => {
     const mainItems = slides.map((slide, idx) => ({
@@ -241,14 +244,17 @@ export function ReferenceGallery({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [lightboxIdx, stepLightbox]);
 
+  useEffect(() => {
+    if (copiedIdx === null) return;
+    const timer = window.setTimeout(() => setCopiedIdx(null), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copiedIdx]);
+
   const handleCopySlide = async (idx: number, pageNum: number) => {
     const ok = await copyToClipboard(tUi(locale, "copySnippet", { page: pageNum }));
     if (ok) {
       setCopiedIdx(idx);
       onToast(tUi(locale, "toastCopiedRef", { page: pageNum }));
-      window.setTimeout(() => {
-        setCopiedIdx((cur) => (cur === idx ? null : cur));
-      }, 1600);
     }
   };
 

@@ -88,9 +88,11 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     ta.style.pointerEvents = "none";
     document.body.appendChild(ta);
     ta.select();
-    const ok = document.execCommand("copy");
-    ta.remove();
-    return ok;
+    try {
+      return document.execCommand("copy");
+    } finally {
+      ta.remove();
+    }
   } catch {
     return false;
   }
@@ -202,21 +204,10 @@ export function createOilSlideClientFace(ctx: unknown): OilSlideClientFace {
         "导出 PPTX 失败",
       ),
     waitForPreviewSignal: async (afterSeq, options) => {
-      const remote = remoteOf();
-      if (remote === undefined) {
-        return { changed: false, seq: afterSeq, signal: null };
-      }
-      const answer = await remote.waitForPreviewSignal(
-        {
-          afterSeq,
-          ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-        },
+      return unwrap(await requireRemote().waitForPreviewSignal(
+        { afterSeq, ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}) },
         options?.signal,
-      );
-      if (!answer.ok || answer.value === undefined) {
-        return { changed: false, seq: afterSeq, signal: null };
-      }
-      return answer.value;
+      ), "Preview notifications unavailable");
     },
     prefillComposer: async (sessionId, text) => {
       try {

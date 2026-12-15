@@ -3,13 +3,13 @@
  * Sync single-source assets from the Oil Slide repository into
  * `dsh-plugin/bundled-assets/` for `npm pack` / `pnpm pack` publishing.
  *
- * Source of truth (never duplicated in git):
+ * Source of truth for the committed distribution:
  * - ../oil-slide/                        -> bundled-assets/skill/
  * - ./assets/oil-slide-mark-512.png      -> bundled-assets/brand/oil-slide-mark-512.png
  * - ./assets/empty-deck-cobalt.webp      -> bundled-assets/brand/empty-deck-cobalt.webp
  */
-import { cp, mkdir, rm, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { cp, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm } from "node:fs/promises";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const IGNORED_NAMES = new Set([
@@ -28,14 +28,16 @@ const BRAND_FILES = [
   "empty-deck-cobalt.webp",
 ];
 
-function shouldCopy(srcPath) {
+async function shouldCopy(srcPath) {
   const name = basename(srcPath);
-  return !IGNORED_NAMES.has(name) && !name.startsWith(".env") && !name.endsWith(".pyc");
+  if (IGNORED_NAMES.has(name) || name.startsWith(".env") || name.endsWith(".pyc")) return false;
+  if ((await lstat(srcPath)).isSymbolicLink()) throw new Error(`Refusing linked asset: ${srcPath}`);
+  return true;
 }
 
 async function assertExists(targetPath, label) {
   try {
-    await stat(targetPath);
+    if (!(await lstat(targetPath)).isFile()) throw new Error();
   } catch {
     throw new Error(`Missing required source (${label}): ${targetPath}`);
   }
@@ -50,21 +52,51 @@ export async function syncBundledAssets(options = {}) {
   const skillSrc = join(repoRoot, "oil-slide");
   const brandSrc = join(pluginRoot, "assets");
 
-  await assertExists(join(skillSrc, "SKILL.md"), "oil-slide/SKILL.md");
+  for (const file of ["SKILL.md", "scripts/manage_slides.py", "scripts/_chrome_checks.py", "scripts/_slide_transaction.py"]) {
+    await assertExists(join(skillSrc, file), `oil-slide/${file}`);
+  }
   for (const file of BRAND_FILES) {
     await assertExists(join(brandSrc, file), `dsh-plugin/assets/${file}`);
   }
 
-  await rm(outRoot, { recursive: true, force: true });
-  await mkdir(join(outRoot, "skill"), { recursive: true });
-  await mkdir(join(outRoot, "brand"), { recursive: true });
-
-  await cp(skillSrc, join(outRoot, "skill"), {
-    recursive: true,
-    filter: shouldCopy,
+  // A mistyped --out must never clear the repository or a source directory.
+  const existing = await lstat(outRoot).catch(err => {
+    if (err.code !== "ENOENT") throw err;
+    return null;
   });
-  for (const file of BRAND_FILES) {
-    await cp(join(brandSrc, file), join(outRoot, "brand", file));
+  if (existing && (!existing.isDirectory() ||
+      (await readdir(outRoot)).some(name => !["skill", "brand", ".DS_Store"].includes(name)))) {
+    throw new Error("Refusing to replace a non-bundle destination");
+  }
+  const parent = dirname(outRoot);
+  await mkdir(parent, { recursive: true });
+  const target = join(await realpath(parent), basename(outRoot));
+  for (const src of [skillSrc, brandSrc]) {
+    const source = await realpath(src);
+    if (target === source || target.startsWith(source + sep) || source.startsWith(target + sep)) {
+      throw new Error("Bundle destination overlaps the source");
+    }
+  }
+  // Copy and validate the whole tree before replacing the previous distribution.
+  const temp = await mkdtemp(join(parent, ".sync-assets-"));
+  const next = join(temp, "next");
+  const prior = join(temp, "prior");
+  let backedUp = false;
+  try {
+    await mkdir(join(next, "brand"), { recursive: true });
+    await cp(skillSrc, join(next, "skill"), { recursive: true, filter: shouldCopy });
+    for (const file of BRAND_FILES) {
+      await cp(join(brandSrc, file), join(next, "brand", file));
+    }
+    if (existing) {
+      await rename(outRoot, prior);
+      backedUp = true;
+    }
+    await rename(next, outRoot);
+    backedUp = false;
+  } finally {
+    if (backedUp) await rename(prior, outRoot);
+    await rm(temp, { recursive: true, force: true });
   }
 
   return {
@@ -91,6 +123,8 @@ if (isDirectRun) {
     } else if (args[i] === "--repo-root" && args[i + 1]) {
       options.repoRoot = args[i + 1];
       i += 1;
+    } else {
+      throw new Error(`Unknown or incomplete sync argument: ${args[i]}`);
     }
   }
   const result = await syncBundledAssets(options);

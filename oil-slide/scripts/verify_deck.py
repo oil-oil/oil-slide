@@ -32,6 +32,7 @@ from PIL import Image, ImageChops, ImageStat
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
+import _chrome_checks
 import crop_asset as ca
 import measure_slide_layout as msl
 from reference_images import discover_reference_images, find_baked_reference_embeds
@@ -743,6 +744,7 @@ def capture_html_slides(
     height: int = 1080,
     spec_path: Path | None = None,
     target_slides: list[int] | None = None,
+    prior_frames: list[dict] | None = None,
 ) -> dict[str, Any]:
     if width == 1920 and height == 1080:
         width, height = _detect_verify_canvas_size(spec_path=spec_path, html_path=html_path)
@@ -1245,6 +1247,11 @@ def capture_html_slides(
                             w: r.width * sx, h: r.height * sy,
                         });
                         const visible = el => {
+                            if (typeof el.checkVisibility === 'function' &&
+                                !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return false;
+                            for (let node = el.parentElement; node && node !== rootNode.parentElement; node = node.parentElement) {
+                                if (getComputedStyle(node).contentVisibility === 'hidden') return false;
+                            }
                             const r = el.getBoundingClientRect();
                             if (r.width <= 0 || r.height <= 0 || getEffectiveVisibility(el) <= 0) return false;
                             const clip = getClipBounds(el);
@@ -1260,6 +1267,9 @@ def capture_html_slides(
                                 text: (el.innerText || el.textContent || '').trim(),
                                 src: el.getAttribute('src'), format: el.dataset.format || null,
                                 rect: slideRect(el.getBoundingClientRect()), textAlign: cs.textAlign,
+                                rightAligned: cs.textAlign === 'right' ||
+                                    (String(el.computedStyleMap?.().get('left')) === 'auto' &&
+                                     String(el.computedStyleMap?.().get('right')) !== 'auto'),
                                 position: cs.position, left: cs.left, top: cs.top, right: cs.right,
                                 offsetParent: parent ? {
                                     isSlide: parent === rootNode, tag: parent.localName,
@@ -1286,14 +1296,7 @@ def capture_html_slides(
                             }
                             if (headerRect) break;
                         }
-                        // Observe the actual value first, including wrong totals and custom formats.
-                        const pageNumEl = Array.from(rootNode.querySelectorAll('[data-role="page-num"]')).find(visible)
-                            || Array.from(rootNode.querySelectorAll('*')).find(el => !el.children.length &&
-                                /^\\d+\\s*\\/\\s*\\d+$/.test((el.textContent || '').trim()) && visible(el));
-                        const pageNumRect = pageNumEl ? {
-                            text: pageNumEl.textContent.trim(), ...slideRect(pageNumEl.getBoundingClientRect()),
-                        } : null;
-
+                        __CHROME_PROBE__
                         const slideAreaPx = Math.max(1, window.innerWidth * window.innerHeight);
                         const domOrderMap = new Map();
                         const cardIdByEl = new Map();
@@ -1349,7 +1352,7 @@ def capture_html_slides(
                         // Hit-testing normally omits pointer-events:none photo layers.
                         const probeStyle = document.createElement('style');
                         probeStyle.textContent = 'body * { pointer-events: auto !important; }';
-                        if (v2) document.head.appendChild(probeStyle);
+                        if (v2 || graphics.length) document.head.appendChild(probeStyle);
                         const contrastSkip = (el, line) => {
                             const y = (line.top + line.bottom) / 2;
                             for (const f of [0.05, 0.5, 0.95]) {
@@ -1434,6 +1437,7 @@ def capture_html_slides(
                                             )
                                         );
                                         for (const lr of lineRects) {
+                                            checkCoverage(el, lr);
                                             const lw = lr.right - lr.left;
                                             const lh = lr.bottom - lr.top;
                                             if (lw < 4 || lh < 4) continue;
@@ -1639,8 +1643,11 @@ def capture_html_slides(
                             roleElements,
                             headerRect,
                             pageNumRect,
+                            chromeFrame: {slide:idx, offsets, occlusions, images, counters, rasters,
+                                roles:roleElements.filter(r => r.visible && (r.owned === 'chrome' ||
+                                    ['logo','tag','page-num','source'].includes(r.role)))},
                         };
-                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
+                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS).replace("__CHROME_PROBE__", _chrome_checks.PROBE),
                     [idx, slide_count],
                 )
 
@@ -2022,8 +2029,16 @@ def capture_html_slides(
     if interactive_check.get("page_errors"):
         issues.append(f"interactive {vp_w}x{vp_h} page errors: {interactive_check['page_errors']}")
 
+    frames = {row["slide"]: row for row in prior_frames or []}
+    for entry in results:
+        frames[entry["slide"]] = entry["metrics"].pop("chromeFrame")
+    ordered_frames = [frames[n] for n in sorted(frames)]
+    chrome_issues = _chrome_checks.audit(html_path, out_dir.parent, ordered_frames, slide_count)
+    issues.extend(f"{item['code']} {json.dumps(item, ensure_ascii=False)}" for item in chrome_issues)
     return {
         "ok": len(issues) == 0,
+        "chrome_issues": chrome_issues,
+        "chrome_frames": ordered_frames,
         "width": width,
         "height": height,
         "issues": issues,
@@ -3342,6 +3357,14 @@ def _verification_facts(report: dict[str, Any], *, no_render: bool) -> dict[str,
     }
 
 
+def _not_run(error, as_json):
+    if as_json:
+        print(json.dumps({"ok": False, "verdict": "not_run", "structural_ok": False,
+                          "verification_ok": False, "delivery_ok": False, "error": str(error)}))
+    print(f"Verification not run: {error}", file=sys.stderr)
+    return 2
+
+
 def main() -> int:
     _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
@@ -3360,13 +3383,14 @@ def main() -> int:
     parser.add_argument("--no-render", action="store_true", help="Skip PPTX-to-PNG visual rendering (audit only)")
     parser.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
     args = parser.parse_args()
+    if args.html:
+        from _slide_transaction import recover_web
+        recover_web(args.html)
 
     if args.spec is not None and not args.spec.is_file():
-        print(f"Error: spec file not found: {args.spec}", file=sys.stderr)
-        return 2
-    if not args.html and not args.pptx:
-        print("Error: specify at least one of --html or --pptx", file=sys.stderr)
-        return 2
+        return _not_run(f"Error: spec file not found: {args.spec}", args.json)
+    if not args.html and (not args.pptx or args.skip_pptx):
+        return _not_run("Error: specify at least one of --html or --pptx", args.json)
 
     slide_count = _infer_slide_count(args.spec, args.html, args.pptx if not args.skip_pptx else None)
     target_slides: list[int] | None = None
@@ -3377,14 +3401,12 @@ def main() -> int:
             try:
                 val = int(tok)
             except ValueError:
-                print(f"Error: invalid slide number in --slides: {tok!r}", file=sys.stderr)
-                return 2
+                return _not_run(f"Error: invalid slide number in --slides: {tok!r}", args.json)
             if 1 <= val <= slide_count:
                 parsed_nums.append(val)
         target_slides = sorted(set(parsed_nums))
         if not target_slides:
-            print(f"Error: --slides {args.slides!r} matched no slides in range 1..{slide_count}", file=sys.stderr)
-            return 2
+            return _not_run(f"Error: --slides {args.slides!r} matched no slides in range 1..{slide_count}", args.json)
     out_dir = args.out_dir
     shots_dir = out_dir / "shots"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3441,8 +3463,16 @@ def main() -> int:
             prior_report = {}
 
     # Never write a partial false-green audit-report.json when slide_count changed or untouched slides lack prior coverage
-    if target_slides and not prior_report:
+    previous_html = prior_report.get("html")
+    prior_frames = previous_html.get("chrome_frames") if isinstance(previous_html, dict) else None
+    if target_slides and (not isinstance(prior_frames, list) or len(prior_frames) != slide_count
+                          or prior_report.get("canvas") != report["canvas"]
+                          or any(not isinstance(frame, dict) or frame.get("slide") != i or
+                                 any(not isinstance(frame.get(k), list) for k in
+                                     ("roles", "images", "offsets", "occlusions", "counters", "rasters"))
+                                 for i, frame in enumerate(prior_frames, 1))):
         target_slides = None
+        prior_frames = []
 
     if args.html:
         html_rep = capture_html_slides(
@@ -3453,6 +3483,7 @@ def main() -> int:
             height=cap_h,
             spec_path=args.spec,
             target_slides=target_slides,
+            prior_frames=prior_frames,
         )
         html_paths = [Path(s["screenshot"]) for s in html_rep["slides"]]
         html_shot_by_num = {int(s["slide"]): Path(s["screenshot"]) for s in html_rep["slides"]}
@@ -3605,13 +3636,15 @@ def main() -> int:
     report["verification_ok"] = all_ok
     report["ok"] = all_ok
     report.update(_verification_facts(report, no_render=args.no_render))
+    report["verdict"] = ("pass" if report["structural_ok"] else "fail") if (
+        "html" in report or "pptx_audit" in report) else "not_run"
     report_path = out_dir / "audit-report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print(f"verify_deck: ok={all_ok} verification_ok={all_ok} slides={slide_count} report={report_path}")
+        print(f"verify_deck: ok={all_ok} verification_ok={all_ok} verdict={report['verdict']} slides={slide_count} report={report_path}")
         if not all_ok:
             for src_key in ("html", "pptx_audit"):
                 for err in report.get(src_key, {}).get("issues", []):
@@ -3625,4 +3658,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        raise SystemExit(_not_run(exc, "--json" in sys.argv))

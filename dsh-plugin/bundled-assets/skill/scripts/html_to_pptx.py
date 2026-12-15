@@ -4978,6 +4978,9 @@ def main() -> int:
     parser.add_argument("--audit", action="store_true", help="Re-open saved PPTX and audit shapes/text boxes")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()
+    if args.html:
+        from _slide_transaction import recover_web
+        recover_web(args.html)
 
     if args.from_manifest is None and args.html is None:
         parser.error("one of the arguments --html or --from-manifest is required")

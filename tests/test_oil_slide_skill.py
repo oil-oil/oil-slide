@@ -1643,6 +1643,32 @@ th{font-size:20px;color:#E09B3E;border-bottom:2px solid #E09B3E;}
                 self.assertIn(f"size: {cw}px {ch}px;", html_txt)
                 self.assertIn(f'data-canvas="{cw}x{ch}"', html_txt)
 
+                # The crop from the quarter-size layout draft is a 4x enlargement.
+                # It proves coordinate mapping, but cannot be used as a delivery asset.
+                low_res = run_py(
+                    SCRIPTS_DIR / "verify_deck.py",
+                    ["--html", str(html_out), "--out-dir", str(verify_dir), "--skip-pptx", "--json"],
+                )
+                self.assertEqual(low_res.returncode, 1, msg=low_res.stderr + low_res.stdout)
+                low_report = json.loads(low_res.stdout)
+                self.assertEqual(low_report["verdict"], "fail")
+                self.assertEqual([(e["code"], e["scale"]) for e in low_report["html"]["chrome_issues"]],
+                                 [("IMAGE_UPSCALED", 4)])
+
+                # Render the synthetic blue artwork at native resolution and repeat the
+                # same crop before exercising the successful end-to-end export.
+                native = tmp_dir / "original.png"
+                art = Image.new("RGB", (cw, ch), (216, 238, 247))
+                ImageDraw.Draw(art).rectangle([80, ch // 2, cw - 80, ch - 80], fill=(58, 131, 239))
+                art.save(native)
+                native_crop = run_py(
+                    SCRIPTS_DIR / "crop_asset.py",
+                    ["--src", str(native), "--bbox", f"80,{ch // 2},{cw - 160},{ch // 2 - 80}",
+                     "--coord-space", "native", "--out", str(crop_out), "--json"],
+                )
+                self.assertEqual(native_crop.returncode, 0, msg=native_crop.stderr + native_crop.stdout)
+                self.assertEqual(json.loads(native_crop.stdout)["size"], [cw - 160, ch // 2 - 80])
+
                 # 5) Compile HTML -> PPTX via html_to_pptx.py (auto-detects canvas size from HTML, keeps PT_PER_PX = 0.5)
                 pptx_out = dist_dir / "deck.pptx"
                 p_pptx = run_py(

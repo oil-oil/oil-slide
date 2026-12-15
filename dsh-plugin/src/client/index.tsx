@@ -18,6 +18,7 @@ import { OilSlideIcon } from "./icons.tsx";
 import { OilSlideTab } from "./OilSlideTab.tsx";
 import { releasePluginCss, remountPluginCss } from "./pluginCss.ts";
 import { createOilSlideClientFace, readCtxService, type OilSlideClientFace } from "./rpc.ts";
+import { watchPreview } from "./previewWatcher.ts";
 import "./styles.css";
 
 const TAB_ID = PACKAGE_NAME;
@@ -227,6 +228,7 @@ function OilSlideTabContent({
 }) {
   return (
     <OilSlideTab
+      key={JSON.stringify([sessionId, cwd])}
       face={face}
       locale={locale}
       remoteReadyTick={remoteReadyTick}
@@ -511,45 +513,18 @@ export function apply(ctx: ClientContext): void {
     }
     remoteReadyStore.bump();
 
-    // Long-poll Host preview notifications so oil_slide_open_preview & compile_pptx
-    // automatically expand the right sidebar and focus/refresh the Oil Slide tab.
-    // Start at -1 so the initial call syncs to the host's current previewSeq without
-    // replaying stale signals from earlier sessions.
-    let stopped = false;
-    let pollController: AbortController | null = null;
-    let lastSeq = -1;
-
-    const runPreviewWatcher = async () => {
-      while (!stopped && (ctx.fiber?.state ?? 0) < 5) {
-        pollController = new AbortController();
-        try {
-          const res = await face.waitForPreviewSignal(lastSeq, {
-            timeoutMs: 20_000,
-            signal: pollController.signal,
-          });
-          if (stopped) break;
-          if (lastSeq < 0 || res.seq > lastSeq) {
-            lastSeq = res.seq;
-          }
-          if (res.changed && res.signal !== null) {
-            previewSignalStore.publish(res.signal);
-            try {
-              ctx.sidebarRight?.openTab(TAB_KIND);
-            } catch {
-              // Ignore when no session is mounted on screen yet.
-            }
-          }
-        } catch {
-          if (stopped) break;
-          await new Promise((r) => setTimeout(r, 1500));
-        }
+    const controller = new AbortController();
+    void watchPreview(face, controller.signal, signal => {
+      previewSignalStore.publish(signal);
+      try {
+        ctx.sidebarRight?.openTab(TAB_KIND);
+      } catch {
+        // No session mounted yet.
       }
-    };
-    void runPreviewWatcher();
+    });
 
     return async () => {
-      stopped = true;
-      pollController?.abort();
+      controller.abort();
       await disposeRemote();
     };
   }, `${PACKAGE_NAME}: remote`);

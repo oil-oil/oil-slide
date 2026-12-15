@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { claimFullscreen } from "./nativeFullscreen.ts";
+import { parseCanvasSize, PREVIEW_META, slideElements } from "../shared/preview.ts";
 import type { DeckSlideInfo, DeckSummary } from "../shared/types.ts";
 import { tUi, type UiLocale } from "./i18n.ts";
 import {
@@ -33,7 +35,7 @@ html, body {
   padding: 0 !important;
   overflow: hidden !important;
 }
-.viewport, .deck-viewport {
+body > :is(.viewport, .deck-viewport) {
   position: relative !important;
   inset: 0 !important;
   width: ${canvasW}px !important;
@@ -41,7 +43,7 @@ html, body {
   overflow: hidden !important;
   display: block !important;
 }
-.deck-stage, #stage {
+body > :is(.viewport, .deck-viewport) > .deck-stage, #deck-stage, #stage {
   position: relative !important;
   left: 0 !important;
   top: 0 !important;
@@ -50,7 +52,7 @@ html, body {
   transform: none !important;
   box-shadow: none !important;
 }
-.deck-controls, .deck-nav, .slide-nav, .nav-controls, .controls, .nav-pill, .deck-hud, .hud {
+body > :is(.deck-controls, .deck-nav, .slide-nav, .nav-controls, .controls, .nav-pill, .deck-hud, .hud, .deck-tapzones) {
   display: none !important;
 }
 `;
@@ -77,19 +79,6 @@ html, body {
 `;
 }
 
-function parseCanvasSize(doc: Document): { width: number; height: number } {
-  const attr = doc.body?.getAttribute("data-canvas") ?? "";
-  const match = attr.match(/^(\d{3,4})x(\d{3,4})$/i);
-  if (match !== null) {
-    const w = Number.parseInt(match[1] ?? "", 10);
-    const h = Number.parseInt(match[2] ?? "", 10);
-    if (w >= 400 && w <= 4096 && h >= 400 && h <= 4096) {
-      return { width: w, height: h };
-    }
-  }
-  return { width: DEFAULT_CANVAS_W, height: DEFAULT_CANVAS_H };
-}
-
 function escapeAttr(val: string): string {
   return val
     .replace(/&/g, "&amp;")
@@ -108,15 +97,15 @@ function resolveSlideBg(doc: Document, slide: HTMLElement): string {
   return "#F7F8FA";
 }
 
-function buildThumbSnapshot(
+export function buildThumbSnapshot(
   doc: Document,
   canvasW: number,
   canvasH: number,
 ): { docs: string[]; bgs: string[] } {
-  const slides = Array.from(doc.querySelectorAll<HTMLElement>(".slide"));
+  const slides = slideElements(doc);
   if (slides.length === 0) return { docs: [], bgs: [] };
 
-  const headParts: string[] = ['<meta charset="utf-8" />'];
+  const headParts: string[] = [PREVIEW_META, '<meta charset="utf-8" />'];
   for (const node of Array.from(doc.head?.children ?? [])) {
     const tag = node.tagName.toLowerCase();
     if (tag === "style" && !node.hasAttribute("data-oil-preview-override")) {
@@ -126,7 +115,7 @@ function buildThumbSnapshot(
   headParts.push(`<style>${buildThumbOverrideCss(canvasW, canvasH)}</style>`);
   const headMarkup = headParts.join("\n");
 
-  const stageEl = doc.getElementById("stage") ?? doc.querySelector(".deck-stage");
+  const stageEl = doc.getElementById("deck-stage") ?? doc.getElementById("stage") ?? doc.querySelector(".deck-stage");
   const stageClass = stageEl?.className || "deck-stage";
   const stageIdAttr = stageEl?.id ? ` id="${escapeAttr(stageEl.id)}"` : "";
 
@@ -149,10 +138,11 @@ function buildThumbSnapshot(
   return { docs, bgs };
 }
 
-function matchRefSlideForPage(slides: DeckSlideInfo[], pageNum: number): DeckSlideInfo | null {
+export function matchRefSlideForPage(slides: DeckSlideInfo[], pageNum: number): DeckSlideInfo | null {
   if (slides.length === 0) return null;
   const byNum = slides.find((s) => s.slideNumber === pageNum);
   if (byNum !== undefined) return byNum;
+  if (slides.some(s => s.slideNumber !== null)) return null;
   const slidePat = new RegExp(`(?:^|[^0-9])(?:s|slide)?0?${pageNum}(?:[^0-9]|$)`, "i");
   const byName = slides.find((s) => slidePat.test(s.name.replace(/\.[^.]+$/, "")));
   return byName ?? slides[pageNum - 1] ?? null;
@@ -239,7 +229,7 @@ function ThumbTile({
   }, [shouldEagerMount, scrollRootRef]);
 
   const thumbBlobUrl = useHtmlBlobUrl(visible && thumbDoc !== undefined ? thumbDoc : "");
-  const thumbScale = thumbW / canvasW;
+  const thumbScale = Math.min(thumbW / canvasW, thumbH / canvasH);
 
   return (
     <button
@@ -379,9 +369,12 @@ export function CanvasPreview({
   useEffect(() => {
     setActiveIdx(0);
     setCanvasDim({ width: DEFAULT_CANVAS_W, height: DEFAULT_CANVAS_H });
+  }, [deck.relPath, workspaceRoot]);
+
+  useEffect(() => {
     setRefImageMap({});
     fetchedRefKeys.current.clear();
-  }, [deck.relPath, workspaceRoot]);
+  }, [deck.slides, workspaceRoot]);
 
   const matchedRefSlide = useMemo(
     () => matchRefSlideForPage(deck.slides ?? [], activeIdx + 1),
@@ -444,7 +437,7 @@ export function CanvasPreview({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [compareDraft, isFullscreen, onCompareDraftChange]);
+  }, [isActive, compareDraft, isFullscreen, onCompareDraftChange]);
 
   const updateSplitFromClientX = useCallback((clientX: number) => {
     const rect = frameRef.current?.getBoundingClientRect();
@@ -457,6 +450,8 @@ export function CanvasPreview({
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setHtmlDoc("");
+    setSlideCount(0);
     setIframeReady(false);
     setErrorMsg(null);
     setThumbDocs([]);
@@ -492,7 +487,7 @@ export function CanvasPreview({
   }, [face, deck.relPath, deck.htmlUpdatedAt, workspaceRoot, refreshNonce, locale]);
 
   const applyActiveSlideToDoc = useCallback((doc: Document, targetIdx: number) => {
-    const slides = Array.from(doc.querySelectorAll<HTMLElement>(".slide"));
+    const slides = slideElements(doc);
     if (slides.length === 0) return;
     const safeIdx = Math.min(Math.max(targetIdx, 0), slides.length - 1);
     slides.forEach((el, i) => {
@@ -535,7 +530,7 @@ export function CanvasPreview({
       doc.head.appendChild(style);
     }
 
-    const slides = Array.from(doc.querySelectorAll<HTMLElement>(".slide"));
+    const slides = slideElements(doc);
     setSlideCount(slides.length);
     applyActiveSlideToDoc(doc, activeIdx);
     // Reveal the active stage slide immediately before cloning thumbnail iframe snapshots
@@ -547,7 +542,7 @@ export function CanvasPreview({
     const targetIframe = iframeRef.current;
     thumbBuildTimerRef.current = window.setTimeout(() => {
       thumbBuildTimerRef.current = null;
-      if (iframeRef.current !== targetIframe) return;
+      if (iframeRef.current !== targetIframe || targetIframe?.contentDocument !== doc) return;
       const liveDoc = iframeRef.current?.contentDocument;
       if (liveDoc === null || liveDoc === undefined) return;
       const snapshot = buildThumbSnapshot(liveDoc, dims.width, dims.height);
@@ -568,8 +563,8 @@ export function CanvasPreview({
     if (btn === null || btn === undefined) return;
     const reduced =
       typeof window !== "undefined" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    btn.scrollIntoView({
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    btn.scrollIntoView?.({
       behavior: reduced ? "auto" : "smooth",
       block: "nearest",
       inline: "center",
@@ -584,20 +579,16 @@ export function CanvasPreview({
     [slideCount],
   );
 
-  // Native Fullscreen API sync & keyboard navigation while fullscreen
+  // Keep native ownership stable when navigating or rebinding key handlers.
   useEffect(() => {
-    if (!isFullscreen) {
-      if (typeof document !== "undefined" && document.fullscreenElement) {
-        void document.exitFullscreen().catch(() => {});
-      }
-      return;
-    }
+    nativeFsEnteredRef.current = false;
+    const stage = stageRef.current;
+    if (stage && isFullscreen) return claimFullscreen(stage);
+  }, [isFullscreen]);
 
+  useEffect(() => {
+    if (!isFullscreen) return;
     const el = stageRef.current;
-    if (el && typeof el.requestFullscreen === "function" && !document.fullscreenElement) {
-      void el.requestFullscreen().catch(() => {});
-    }
-
     const onFsChange = () => {
       if (!document.fullscreenElement) {
         if (nativeFsEnteredRef.current) {
@@ -610,6 +601,7 @@ export function CanvasPreview({
     };
 
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
         onExitFullscreen?.();
@@ -626,7 +618,6 @@ export function CanvasPreview({
     return () => {
       document.removeEventListener("fullscreenchange", onFsChange);
       window.removeEventListener("keydown", onKey);
-      nativeFsEnteredRef.current = false;
     };
   }, [isFullscreen, activeIdx, selectSlide, onExitFullscreen]);
 
@@ -665,7 +656,7 @@ export function CanvasPreview({
   const thumbH = STUDIO_THUMB_H;
   const thumbW = isStandard16x9
     ? STUDIO_THUMB_W
-    : Math.max(40, Math.round((canvasDim.width / canvasDim.height) * thumbH));
+    : Math.max(1, Math.round((canvasDim.width / canvasDim.height) * thumbH));
 
   return (
     <div

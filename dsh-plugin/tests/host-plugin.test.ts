@@ -69,9 +69,13 @@ describe("Cordis Host plugin registration & runtime wiring", () => {
 
     // 2. Host tools registered (no style picker tool)
     expect([...registeredTools.keys()].sort()).toEqual([
+      "oil_slide_assemble",
       "oil_slide_compile_pptx",
       "oil_slide_doctor",
+      "oil_slide_manage_slides",
+      "oil_slide_media_slot",
       "oil_slide_open_preview",
+      "oil_slide_verify",
     ]);
 
     // 3. TypertRemoteService exposed on Cordis context

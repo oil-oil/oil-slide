@@ -1,17 +1,17 @@
+import { z } from "zod";
 import Schema from "@deepseek-ai/schemastery";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readFile, readdir, readlink, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, stat } from "node:fs/promises";
 import path, { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { z } from "zod";
+import { createHash, randomUUID } from "node:crypto";
+import { defaultTreeAdapter, html, parse, serialize } from "parse5";
 import { BUNDLED_SKILL_RANK } from "@deepseek-ai/dsh-skill";
 import { defineTool } from "@deepseek-ai/dsh-tools";
-// src/host/assets.ts
 const MIME_BY_EXT$1 = {
 	".webp": "image/webp",
 	".png": "image/png",
@@ -95,7 +95,90 @@ async function loadBrandAssets(brandDir) {
 	brandCache.set(brandDir, result);
 	return result;
 }
-// src/host/credentials.ts
+const run = promisify(execFile);
+var CliFailure = class extends Error {
+	exitCode;
+	receipt;
+	stderr;
+	constructor(message, exitCode = null, receipt = {}, stderr = "") {
+		super(message);
+		this.exitCode = exitCode;
+		this.receipt = receipt;
+		this.stderr = stderr;
+	}
+};
+const object = z.record(z.string(), z.unknown());
+function decode(raw) {
+	try {
+		return object.parse(JSON.parse(raw));
+	} catch {
+		return;
+	}
+}
+function failure(script, result, code, stderr) {
+	const issues = result.audit?.issues;
+	const detail = result.error || Array.isArray(issues) && issues.join("\n") || stderr.trim() || "script did not report success";
+	return new CliFailure(`${script} (exit ${code}): ${String(detail)}`, code, result, stderr);
+}
+/** Parse the entire JSON document. Never parse a truncated stdout tail or a prior report file. */
+async function runCli(bin, path, args, cwd, options = {}) {
+	const script = basename(path);
+	const timeout = options.timeout ?? 6e4;
+	let stdout;
+	let stderr;
+	let exitCode = 0;
+	options.signal?.throwIfAborted();
+	const child = run(bin, [
+		path,
+		...args,
+		"--json"
+	], {
+		cwd,
+		maxBuffer: options.maxBuffer ?? 16777216,
+		encoding: "utf8"
+	});
+	let forced;
+	let timedOut = false;
+	const stop = () => {
+		if (forced) return;
+		child.child.kill("SIGTERM");
+		forced = setTimeout(() => child.child.kill("SIGKILL"), 1500);
+	};
+	const deadline = setTimeout(() => {
+		timedOut = true;
+		stop();
+	}, timeout);
+	options.signal?.addEventListener("abort", stop, { once: true });
+	try {
+		({stdout, stderr} = await child);
+	} catch (e) {
+		options.signal?.throwIfAborted();
+		const err = e;
+		stderr = err.stderr ?? "";
+		stdout = err.stdout ?? "";
+		if (timedOut || typeof err.code !== "number" || err.killed) throw new CliFailure(`${script}: ${err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output exceeds buffer" : timedOut ? `timeout after ${timeout}ms` : err.message}`, null, {}, stderr);
+		exitCode = err.code;
+	} finally {
+		clearTimeout(deadline);
+		clearTimeout(forced);
+		options.signal?.removeEventListener("abort", stop);
+	}
+	options.signal?.throwIfAborted();
+	if (timedOut) throw new CliFailure(`${script}: timeout after ${timeout}ms`);
+	const result = decode(stdout);
+	if (!result) {
+		if (exitCode !== 0) throw failure(script, decode(stderr) ?? {}, exitCode, stderr);
+		throw new CliFailure(`${script}: missing or malformed JSON output`, exitCode, {}, stderr);
+	}
+	const verification = script === "verify_deck.py" && exitCode === 1 && result.ok === false && result.verification_ok === false && ["pass", "fail"].includes(String(result.verdict));
+	const listing = script === "fill_media_slot.py" && args.includes("--list") && result.ok === void 0 && Array.isArray(result.slots);
+	if (!verification && (exitCode !== 0 || result.ok !== true && !listing)) throw failure(script, result, exitCode, stderr);
+	return {
+		result,
+		exitCode,
+		stderr
+	};
+}
 const IMAGE_TOKEN_REFS = ["OIL_SLIDE_TOKEN", "OIL_TOKEN"];
 const OIL_SLIDE_CONFIG_LABEL = "oil-slide/config.json";
 function resolveOilSlideConfigPath(options = {}) {
@@ -154,14 +237,18 @@ async function inspectImageTokenStatus(ctx, options = {}) {
 		source: sources.size > 0 ? [...sources].join(", ") : "none"
 	};
 }
-// src/host/doctor.ts
-const execFileAsync$1 = promisify(execFile);
+const execFileAsync = promisify(execFile);
 const REQUIRED_SCRIPTS = [
 	"html_to_pptx.py",
 	"deck_shell.py",
 	"measure_slide_layout.py",
 	"prepare_plate.py",
-	"verify_deck.py"
+	"verify_deck.py",
+	"manage_slides.py",
+	"fill_media_slot.py",
+	"_deck_contract.py",
+	"_chrome_checks.py",
+	"_slide_transaction.py"
 ];
 const PYTHON_PROBE_SCRIPT = `
 import json, sys, os
@@ -212,7 +299,7 @@ function candidatePythonBins(assets) {
 }
 async function probePython(bin, signal) {
 	try {
-		const { stdout } = await execFileAsync$1(bin, ["-c", PYTHON_PROBE_SCRIPT], {
+		const { stdout } = await execFileAsync(bin, ["-c", PYTHON_PROBE_SCRIPT], {
 			timeout: 8e3,
 			signal
 		});
@@ -220,6 +307,7 @@ async function probePython(bin, signal) {
 		if (typeof parsed.version === "string") return parsed;
 		return null;
 	} catch {
+		signal?.throwIfAborted();
 		return null;
 	}
 }
@@ -233,12 +321,13 @@ function pythonCacheKey(assets) {
 * without importing Playwright or launching Chromium drivers.
 */
 async function resolvePythonBinFast(assets, signal) {
+	signal?.throwIfAborted();
 	const key = pythonCacheKey(assets);
 	const now = Date.now();
 	if (cachedFastPython !== null && cachedFastPython.key === key && cachedFastPython.expiresAt > now) return cachedFastPython.bin;
 	if (cachedBestPython !== null && cachedBestPython.key === key && cachedBestPython.expiresAt > now) return cachedBestPython.value?.bin ?? null;
 	for (const bin of candidatePythonBins(assets)) try {
-		const { stdout } = await execFileAsync$1(bin, ["-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"], {
+		const { stdout } = await execFileAsync(bin, ["-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"], {
 			timeout: 3e3,
 			signal
 		});
@@ -251,7 +340,9 @@ async function resolvePythonBinFast(assets, signal) {
 			};
 			return bin;
 		}
-	} catch {}
+	} catch {
+		signal?.throwIfAborted();
+	}
 	cachedFastPython = {
 		key,
 		bin: null,
@@ -260,6 +351,7 @@ async function resolvePythonBinFast(assets, signal) {
 	return null;
 }
 async function resolveBestPython(assets, signal, options) {
+	signal?.throwIfAborted();
 	const key = pythonCacheKey(assets);
 	const now = Date.now();
 	if (!options?.forceRefresh && cachedBestPython !== null && cachedBestPython.key === key && cachedBestPython.expiresAt > now) return cachedBestPython.value;
@@ -267,7 +359,8 @@ async function resolveBestPython(assets, signal, options) {
 	for (const bin of candidatePythonBins(assets)) {
 		const probe = await probePython(bin, signal);
 		if (probe === null) continue;
-		if ((probe.major > 3 || probe.major === 3 && probe.minor >= 10) && probe.pillow && probe.pptx && probe.playwright) {
+		const isPy310 = probe.major > 3 || probe.major === 3 && probe.minor >= 10;
+		if (isPy310 && probe.pillow && probe.pptx && probe.playwright) {
 			const result = {
 				bin,
 				probe
@@ -279,7 +372,7 @@ async function resolveBestPython(assets, signal, options) {
 			};
 			return result;
 		}
-		if (fallback === null) fallback = {
+		if (isPy310 && (fallback === null || probe.pillow && !fallback.probe.pillow)) fallback = {
 			bin,
 			probe
 		};
@@ -381,7 +474,195 @@ async function runEnvironmentDoctor(options) {
 		checks
 	};
 }
-// src/host/imageOptimizer.ts
+async function recoverDeckIfNeeded(deck) {
+	if (!(await readdir(deck, { withFileTypes: true }).catch((err) => {
+		if (err.code === "ENOENT") return [];
+		throw err;
+	})).some((entry) => entry.isDirectory() && /^\.order-[a-f0-9]{32}$/.test(entry.name))) return;
+	const assets = resolvePluginAssets();
+	const python = await resolvePythonBinFast(assets);
+	if (!python) throw new Error("Python 3.10+ required to recover an interrupted slide edit");
+	await runCli(python, join(assets.scriptsDir, "_slide_transaction.py"), [deck], deck);
+}
+/**
+* A preview can rebuild the index while a tool is changing fragments. Serialize
+* those operations by resolved deck directory, including the read after assembly.
+* Distinct decks never wait for one another. Failed jobs cannot poison the queue.
+*/
+const pending = /* @__PURE__ */ new Map();
+async function withDeckAccess(deck, signal, run) {
+	signal?.throwIfAborted();
+	const previous = pending.get(deck) ?? Promise.resolve();
+	let started = false;
+	const job = previous.then(async () => {
+		started = true;
+		signal?.throwIfAborted();
+		await recoverDeckIfNeeded(deck);
+		signal?.throwIfAborted();
+		try {
+			return await run();
+		} catch (err) {
+			await recoverDeckIfNeeded(deck);
+			throw err;
+		}
+	});
+	const release = () => {
+		if (pending.get(deck) === tail) pending.delete(deck);
+	};
+	const tail = job.then(release, release);
+	pending.set(deck, tail);
+	if (!signal) return job;
+	let abort;
+	const cancelled = new Promise((_, reject) => {
+		abort = () => {
+			if (!started) reject(signal.reason);
+		};
+		signal.addEventListener("abort", abort, { once: true });
+	});
+	try {
+		return await Promise.race([job, cancelled]);
+	} finally {
+		signal.removeEventListener("abort", abort);
+	}
+}
+/** Both the main frame and lazily reconstructed thumbnail frames are inert. */
+const PREVIEW_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
+const inactive = /* @__PURE__ */ new Set([
+	"script",
+	"iframe",
+	"frame",
+	"frameset",
+	"object",
+	"embed",
+	"base",
+	"link",
+	"noscript",
+	"template",
+	"portal",
+	"animate",
+	"animatemotion",
+	"animatetransform",
+	"set"
+]);
+const blocked = /* @__PURE__ */ new Set([
+	"srcdoc",
+	"srcset",
+	"imagesrcset",
+	"ping",
+	"action",
+	"formaction",
+	"autofocus",
+	"contenteditable",
+	"target",
+	"download",
+	"manifest",
+	"codebase",
+	"background"
+]);
+const urls = /* @__PURE__ */ new Set([
+	"src",
+	"href",
+	"xlink:href",
+	"poster",
+	"data",
+	"longdesc",
+	"usemap",
+	"cite"
+]);
+const cleanCss = (css) => css.replace(/@import\s+[^;]+;?/gi, "").replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (match, _, value) => /^(?:#|data:(?:image|font|application)\/)/i.test(value.trim()) ? match : "none");
+/** Only nodes that fetch images and CSS are resources. Source examples, comments,
+* arbitrary data attributes and the player's script text must remain literal. */
+function parseResources(raw) {
+	const doc = parse(raw);
+	const images = [], styles = [], links = [];
+	const pending = doc.childNodes.filter(defaultTreeAdapter.isElementNode);
+	while (pending.length) {
+		const node = pending.pop();
+		const tag = node.tagName.toLowerCase();
+		for (const attr of node.attrs) {
+			if (attr.name === "style") styles.push(attr);
+			if (attr.name === "src" && (tag === "img" || tag === "input" && node.attrs.some((a) => a.name === "type" && a.value.toLowerCase() === "image")) || tag === "video" && attr.name === "poster" || ["image", "feimage"].includes(tag) && attr.name === "href") images.push(attr);
+		}
+		if (tag === "link" && node.attrs.some((a) => a.name === "rel" && /(?:^|\s)stylesheet(?:\s|$)/i.test(a.value))) {
+			const href = node.attrs.find((a) => a.name === "href")?.value;
+			const parent = node.parentNode;
+			if (href && parent) links.push({
+				href,
+				replace(css) {
+					const style = defaultTreeAdapter.createElement("style", html.NS.HTML, [{
+						name: "data-inlined-href",
+						value: href
+					}, ...node.attrs.filter((a) => a.name === "media")]);
+					defaultTreeAdapter.insertText(style, css.replace(/<\/style/gi, "\\3c /style"));
+					defaultTreeAdapter.insertBefore(parent, style, node);
+					defaultTreeAdapter.detachNode(node);
+				}
+			});
+		}
+		for (const child of node.childNodes) if (defaultTreeAdapter.isElementNode(child)) pending.push(child);
+		else if (tag === "style" && defaultTreeAdapter.isTextNode(child)) styles.push(child);
+	}
+	return {
+		doc,
+		images,
+		styles,
+		links
+	};
+}
+function inspectDocument(doc, preview, original) {
+	let slideCount = 0;
+	const pending = [];
+	const root = doc.childNodes.find(defaultTreeAdapter.isElementNode);
+	let policy;
+	if (root) pending.push([root, false]);
+	while (pending.length) {
+		const [node, nested] = pending.pop();
+		if (node === policy) continue;
+		const tag = node.tagName.toLowerCase();
+		if (preview) {
+			if (inactive.has(tag) || tag === "meta" && node.attrs.some((a) => a.name === "http-equiv")) {
+				defaultTreeAdapter.detachNode(node);
+				continue;
+			}
+			node.attrs = node.attrs.filter((attr) => {
+				const key = attr.name.toLowerCase();
+				if (key.startsWith("on") || blocked.has(key)) return false;
+				if (key === "style") attr.value = cleanCss(attr.value);
+				if (!urls.has(key)) return true;
+				const value = attr.value.replace(/[\u0000-\u0020]/g, "");
+				return value.startsWith("#") && tag !== "a" && tag !== "area" || /^data:image\//i.test(value) && [
+					"img",
+					"image",
+					"feimage",
+					"video"
+				].includes(tag);
+			});
+			if (tag === "style") {
+				for (const child of node.childNodes) if (defaultTreeAdapter.isTextNode(child)) child.value = cleanCss(child.value);
+			}
+			if (tag === "head" && node.namespaceURI === html.NS.HTML) {
+				const meta = defaultTreeAdapter.createElement("meta", html.NS.HTML, [{
+					name: "http-equiv",
+					value: "Content-Security-Policy"
+				}, {
+					name: "content",
+					value: PREVIEW_CSP
+				}]);
+				if (node.childNodes[0]) defaultTreeAdapter.insertBefore(node, meta, node.childNodes[0]);
+				else defaultTreeAdapter.appendChild(node, meta);
+				policy = meta;
+			}
+		}
+		const shared = node.attrs.some((a) => a.name === "data-oil-owned" && a.value === "chrome");
+		const slide = node.attrs.some((a) => a.name === "class" && a.value.split(/\s+/).includes("slide"));
+		if (slide && !nested && !shared) slideCount++;
+		for (const child of node.childNodes) if (defaultTreeAdapter.isElementNode(child)) pending.push([child, nested || shared || slide]);
+	}
+	return {
+		html: preview || original === void 0 ? serialize(doc) : original,
+		slideCount
+	};
+}
 const CACHE_DIR = join(tmpdir(), "dsh-oil-slide-img-cache-v1");
 const MAX_MEM_ENTRIES = 128;
 const MIN_CONVERT_BYTES = 36864;
@@ -626,7 +907,6 @@ async function optimizeSingleImage(spec, assets, signal) {
 	const key = buildOptimizeKey(spec);
 	return (await optimizeImagesBatch([spec], assets, signal)).get(key) ?? null;
 }
-// src/host/decks.ts
 const IGNORED_DIRS = /* @__PURE__ */ new Set([
 	".git",
 	".next",
@@ -663,7 +943,7 @@ const MIME_BY_EXT = {
 };
 const MAX_IMAGE_BYTES = 15728640;
 const MAX_SCAN_DEPTH = 3;
-function toPosix$1(p) {
+function toPosix(p) {
 	return p.split(sep).join("/");
 }
 function assertAbsoluteWorkspace(workspaceRoot) {
@@ -762,8 +1042,18 @@ function labelForSlide(filename, slideNumber, kind) {
 	if (slideNumber !== null) return `第 ${slideNumber} 页`;
 	return filename.replace(/\.[^.]+$/, "");
 }
+async function localInfo(base, file) {
+	let current = base;
+	let info;
+	for (const part of relative(base, file).split(sep)) {
+		current = join(current, part);
+		info = await lstat(current).catch(() => null);
+		if (!info || info.isSymbolicLink()) return null;
+	}
+	return info ?? null;
+}
 async function listImagesInDir(workspaceRoot, dirPath, forceKind) {
-	if (!existsSync(dirPath)) return [];
+	if (!(await localInfo(workspaceRoot, dirPath))?.isDirectory()) return [];
 	const entries = await readdir(dirPath, { withFileTypes: true }).catch(() => []);
 	const items = [];
 	for (const entry of entries) {
@@ -772,7 +1062,7 @@ async function listImagesInDir(workspaceRoot, dirPath, forceKind) {
 		if (!IMAGE_EXTENSIONS.has(ext) || ext === ".svg") continue;
 		if (forceKind !== "verify" && isIgnoredAuxImage(entry.name)) continue;
 		const abs = join(dirPath, entry.name);
-		const relPath = toPosix$1(relative(workspaceRoot, abs));
+		const relPath = toPosix(relative(workspaceRoot, abs));
 		if (isIgnoredSlideRelPath(relPath)) continue;
 		const info = await stat(abs).catch(() => null);
 		if (info === null) continue;
@@ -798,17 +1088,17 @@ async function listImagesInDir(workspaceRoot, dirPath, forceKind) {
 }
 async function findPptxInDist(workspaceRoot, deckDir) {
 	const distDir = join(deckDir, "dist");
-	if (!existsSync(distDir)) return null;
+	if (!(await localInfo(deckDir, distDir))?.isDirectory()) return null;
 	const entries = await readdir(distDir, { withFileTypes: true }).catch(() => []);
 	const pptxFiles = [];
 	for (const entry of entries) {
 		if (!entry.isFile() || extname(entry.name).toLowerCase() !== ".pptx") continue;
-		if (entry.name.startsWith("~$")) continue;
+		if (entry.name.startsWith("~$") || entry.name.startsWith(".")) continue;
 		const abs = join(distDir, entry.name);
 		const info = await stat(abs).catch(() => null);
 		if (info === null) continue;
 		pptxFiles.push({
-			relPath: toPosix$1(relative(workspaceRoot, abs)),
+			relPath: toPosix(relative(workspaceRoot, abs)),
 			mtimeMs: info.mtimeMs,
 			preferred: entry.name === "deck.pptx"
 		});
@@ -826,6 +1116,7 @@ async function findPptxInDist(workspaceRoot, deckDir) {
 	} : null;
 }
 async function inspectDeckDir(workspaceRoot, deckDir) {
+	await recoverDeckIfNeeded(deckDir);
 	const refDirs = [join(deckDir, "assets", "reference"), join(deckDir, "reference")];
 	let rawRefImages = [];
 	for (const refDir of refDirs) {
@@ -837,13 +1128,14 @@ async function inspectDeckDir(workspaceRoot, deckDir) {
 	}
 	const exploreSlides = await listImagesInDir(workspaceRoot, join(deckDir, "assets", "explore"), "explore");
 	const htmlAbs = join(deckDir, "web", "index.html");
-	const htmlInfo = existsSync(htmlAbs) ? await stat(htmlAbs).catch(() => null) : null;
+	const entry = await localInfo(deckDir, htmlAbs);
+	const htmlInfo = entry?.isFile() ? entry : null;
 	const pptx = await findPptxInDist(workspaceRoot, deckDir);
 	if (rawRefImages.length === 0 && exploreSlides.length === 0 && htmlInfo === null && pptx === null) return null;
 	const overview = rawRefImages.find((img) => img.kind === "overview") ?? null;
 	const slides = rawRefImages.filter((img) => img.kind === "slide");
 	const verifyImages = await listImagesInDir(workspaceRoot, join(deckDir, "verify"), "verify");
-	const rel = toPosix$1(relative(workspaceRoot, deckDir));
+	const rel = toPosix(relative(workspaceRoot, deckDir));
 	const relPath = rel === "" ? "." : rel;
 	const name = relPath === "." ? basename(workspaceRoot) : basename(deckDir);
 	const mtimes = [];
@@ -853,9 +1145,22 @@ async function inspectDeckDir(workspaceRoot, deckDir) {
 	if (htmlInfo !== null) mtimes.push(htmlInfo.mtimeMs);
 	if (pptx !== null) mtimes.push(pptx.mtimeMs);
 	const latestMs = mtimes.length > 0 ? Math.max(...mtimes) : Date.now();
-	const htmlRelPath = htmlInfo !== null ? toPosix$1(relative(workspaceRoot, htmlAbs)) : null;
+	const htmlRelPath = htmlInfo !== null ? toPosix(relative(workspaceRoot, htmlAbs)) : null;
 	const pptxRelPath = pptx?.relPath ?? null;
-	const pptxStale = htmlInfo !== null && pptx !== null ? htmlInfo.mtimeMs > pptx.mtimeMs + 1e3 : false;
+	const notes = await localInfo(deckDir, join(deckDir, "notes", "speaker-notes.md"));
+	const theme = await localInfo(deckDir, join(deckDir, "web", "theme.json"));
+	const folder = join(deckDir, "web", "slides");
+	const fragments = await localInfo(deckDir, folder);
+	let sourceMs = Math.max(theme?.mtimeMs ?? 0, htmlInfo?.mtimeMs ?? 0);
+	if (fragments?.isDirectory()) {
+		sourceMs = Math.max(sourceMs, fragments.mtimeMs);
+		for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+			if (!entry.isFile() || !/\.(?:html?|json)$/i.test(entry.name)) continue;
+			const fragment = await stat(join(folder, entry.name)).catch(() => null);
+			sourceMs = Math.max(sourceMs, fragment?.mtimeMs ?? 0);
+		}
+	}
+	const pptxStale = pptx !== null && Math.max(sourceMs, notes?.mtimeMs ?? 0) > pptx.mtimeMs;
 	return {
 		id: relPath,
 		name,
@@ -867,7 +1172,7 @@ async function inspectDeckDir(workspaceRoot, deckDir) {
 		verifyImages,
 		htmlRelPath,
 		pptxRelPath,
-		htmlUpdatedAt: htmlInfo !== null ? new Date(htmlInfo.mtimeMs).toISOString() : null,
+		htmlUpdatedAt: htmlInfo !== null ? new Date(sourceMs).toISOString() : null,
 		pptxUpdatedAt: pptx !== null ? new Date(pptx.mtimeMs).toISOString() : null,
 		pptxStale,
 		updatedAt: new Date(latestMs).toISOString()
@@ -1032,22 +1337,23 @@ async function inlineAssetUrl(deckRealRoot, baseDir, rawRef, cache, depMap, preO
 }
 async function collectCssAssetSpecs(cssText, deckRealRoot, cssDir, specsByPath) {
 	const matches = [...cssText.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)];
-	for (const m of matches) {
-		const realTarget = await resolveConfinedDeckAsset(deckRealRoot, cssDir, m[2] ?? "");
-		if (realTarget === null || specsByPath.has(realTarget)) continue;
-		const ext = extname(realTarget).toLowerCase();
-		if (MIME_BY_EXT[ext] === void 0) continue;
-		const info = await stat(realTarget).catch(() => null);
-		if (info === null || !info.isFile() || info.size > MAX_IMAGE_BYTES) continue;
-		specsByPath.set(realTarget, {
-			realPath: realTarget,
-			mtimeMs: info.mtimeMs,
-			size: info.size,
-			quality: INLINE_WEBP_QUALITY
-		});
-	}
+	for (const m of matches) await collectImageSpec(m[2] ?? "", deckRealRoot, cssDir, specsByPath);
 }
-async function rewriteCssAssetUrls(cssText, deckRealRoot, cssDir, cache, depMap, preOptimized) {
+async function collectImageSpec(rawUrl, deckRealRoot, base, specsByPath) {
+	const realTarget = await resolveConfinedDeckAsset(deckRealRoot, base, rawUrl);
+	if (realTarget === null || specsByPath.has(realTarget)) return;
+	const ext = extname(realTarget).toLowerCase();
+	if (MIME_BY_EXT[ext] === void 0) return;
+	const info = await stat(realTarget).catch(() => null);
+	if (info === null || !info.isFile() || info.size > MAX_IMAGE_BYTES) return;
+	specsByPath.set(realTarget, {
+		realPath: realTarget,
+		mtimeMs: info.mtimeMs,
+		size: info.size,
+		quality: INLINE_WEBP_QUALITY
+	});
+}
+async function rewriteCssAssetUrls(cssText, deckRealRoot, cssDir, cache, depMap, onMissing, preOptimized) {
 	const matches = [...cssText.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)];
 	if (matches.length === 0) return cssText;
 	let out = "";
@@ -1059,6 +1365,7 @@ async function rewriteCssAssetUrls(cssText, deckRealRoot, cssDir, cache, depMap,
 		const rawUrl = m[2] ?? "";
 		out += cssText.slice(cursor, start);
 		const inlined = await inlineAssetUrl(deckRealRoot, cssDir, rawUrl, cache, depMap, preOptimized);
+		if (inlined === null && !isExternalOrSpecialUrl(rawUrl)) onMissing();
 		out += inlined !== null ? `url(${quote}${inlined}${quote})` : full;
 		cursor = start + full.length;
 	}
@@ -1070,8 +1377,9 @@ async function buildInlinedDeckHtml(workspaceRoot, deckRelPath, options) {
 	const root = assertAbsoluteWorkspace(workspaceRoot);
 	const deckAbs = normalizedDeck === "." ? root : await resolveConfinedWorkspacePath(root, normalizedDeck);
 	const deckRealRoot = await realpath(deckAbs);
-	const htmlAbs = join(deckRealRoot, "web", "index.html");
-	const htmlRelPath = toPosix$1(relative(root, htmlAbs));
+	await recoverDeckIfNeeded(deckRealRoot);
+	const htmlAbs = await resolveConfinedWorkspacePath(deckRealRoot, "web/index.html");
+	const htmlRelPath = toPosix(relative(root, htmlAbs));
 	const htmlStat = await stat(htmlAbs).catch(() => null);
 	if (htmlStat === null || !htmlStat.isFile()) return {
 		found: false,
@@ -1083,8 +1391,10 @@ async function buildInlinedDeckHtml(workspaceRoot, deckRelPath, options) {
 	};
 	const optMode = options.assets !== void 0 ? "webp" : "raw";
 	const cacheKey = `${htmlAbs}:${options.stripScripts ? "preview" : "standalone"}:${optMode}`;
+	const raw = await readFile(htmlAbs, "utf8");
+	const htmlDigest = createHash("sha256").update(raw).digest("hex");
 	const existing = inlinedHtmlCache.get(cacheKey);
-	if (existing !== void 0 && await isCacheEntryFresh(existing)) {
+	if (existing?.htmlDigest === htmlDigest && await isCacheEntryFresh(existing)) {
 		setInlinedHtmlCache(cacheKey, existing);
 		return {
 			...existing.result,
@@ -1098,88 +1408,68 @@ async function buildInlinedDeckHtml(workspaceRoot, deckRelPath, options) {
 		mtimeMs: htmlStat.mtimeMs,
 		size: htmlStat.size
 	}]]);
-	let html = await readFile(htmlAbs, "utf8");
-	const linkMatches = [...html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*>/gi)];
-	const resolvedLinks = [];
-	for (const m of linkMatches) {
-		const tag = m[0];
-		const href = tag.match(/\bhref=(["'])([^"']+)\1/i)?.[2];
-		if (href === void 0 || isExternalOrSpecialUrl(href)) continue;
-		const cssAbs = await resolveConfinedDeckAsset(deckRealRoot, htmlDir, href);
-		if (cssAbs === null || extname(cssAbs).toLowerCase() !== ".css") continue;
-		const cssInfo = await stat(cssAbs).catch(() => null);
-		if (cssInfo === null || !cssInfo.isFile()) continue;
-		const cssRaw = await readFile(cssAbs, "utf8").catch(() => null);
-		if (cssRaw === null) continue;
-		depMap.set(cssAbs, {
-			mtimeMs: cssInfo.mtimeMs,
-			size: cssInfo.size
+	const { doc, images, styles, links } = parseResources(raw);
+	let cacheable = true;
+	const onMissing = () => {
+		cacheable = false;
+	};
+	const css = styles.map((ref) => ({
+		value: ref.value,
+		dir: htmlDir,
+		apply: (value) => {
+			ref.value = value;
+		}
+	}));
+	for (const link of links) {
+		if (isExternalOrSpecialUrl(link.href)) continue;
+		const path = await resolveConfinedDeckAsset(deckRealRoot, htmlDir, link.href);
+		if (!path || extname(path).toLowerCase() !== ".css") {
+			onMissing();
+			continue;
+		}
+		const info = await stat(path).catch(() => null);
+		if (!info?.isFile()) {
+			onMissing();
+			continue;
+		}
+		const value = await readFile(path, "utf8").catch(() => null);
+		if (value === null) {
+			onMissing();
+			continue;
+		}
+		depMap.set(path, {
+			mtimeMs: info.mtimeMs,
+			size: info.size
 		});
-		resolvedLinks.push({
-			tag,
-			href,
-			cssAbs,
-			cssRaw
+		css.push({
+			value,
+			dir: dirname(path),
+			apply: link.replace
 		});
 	}
 	let preOptimized;
+	const localImages = images.filter((ref) => !isExternalOrSpecialUrl(ref.value));
 	if (options.assets !== void 0) {
-		const specsByPath = /* @__PURE__ */ new Map();
-		for (const link of resolvedLinks) await collectCssAssetSpecs(link.cssRaw, deckRealRoot, dirname(link.cssAbs), specsByPath);
-		await collectCssAssetSpecs(html, deckRealRoot, htmlDir, specsByPath);
-		const attrScan = [...html.matchAll(/\b(src|poster|xlink:href|href)=(["'])([^"']+)\2/gi)];
-		for (const m of attrScan) {
-			const rawUrl = m[3] ?? "";
-			const ext = extname((rawUrl.split(/[?#]/)[0] ?? "").trim()).toLowerCase();
-			if (!IMAGE_EXTENSIONS.has(ext) || isExternalOrSpecialUrl(rawUrl)) continue;
-			const realTarget = await resolveConfinedDeckAsset(deckRealRoot, htmlDir, rawUrl);
-			if (realTarget === null || specsByPath.has(realTarget)) continue;
-			const info = await stat(realTarget).catch(() => null);
-			if (info === null || !info.isFile() || info.size > MAX_IMAGE_BYTES) continue;
-			specsByPath.set(realTarget, {
-				realPath: realTarget,
-				mtimeMs: info.mtimeMs,
-				size: info.size,
-				quality: INLINE_WEBP_QUALITY
-			});
-		}
-		if (specsByPath.size > 0) preOptimized = await optimizeImagesBatch([...specsByPath.values()], options.assets, options.signal);
+		const specs = /* @__PURE__ */ new Map();
+		for (const style of css) await collectCssAssetSpecs(style.value, deckRealRoot, style.dir, specs);
+		for (const ref of localImages) await collectImageSpec(ref.value, deckRealRoot, htmlDir, specs);
+		if (specs.size) preOptimized = await optimizeImagesBatch([...specs.values()], options.assets, options.signal);
 	}
-	for (const link of resolvedLinks) {
-		const cssRewritten = await rewriteCssAssetUrls(link.cssRaw, deckRealRoot, dirname(link.cssAbs), assetCache, depMap, preOptimized);
-		html = html.replace(link.tag, `<style data-inlined-href="${link.href}">${cssRewritten}</style>`);
+	for (const style of css) style.apply(await rewriteCssAssetUrls(style.value, deckRealRoot, style.dir, assetCache, depMap, onMissing, preOptimized));
+	for (const ref of localImages) {
+		const data = await inlineAssetUrl(deckRealRoot, htmlDir, ref.value, assetCache, depMap, preOptimized);
+		if (data === null) onMissing();
+		else ref.value = data;
 	}
-	html = await rewriteCssAssetUrls(html, deckRealRoot, htmlDir, assetCache, depMap, preOptimized);
-	const attrMatches = [...html.matchAll(/\b(src|poster|xlink:href|href)=(["'])([^"']+)\2/gi)];
-	if (attrMatches.length > 0) {
-		let rebuilt = "";
-		let cursor = 0;
-		for (const m of attrMatches) {
-			const start = m.index ?? 0;
-			const full = m[0];
-			const attrName = m[1] ?? "src";
-			const quote = m[2] ?? "\"";
-			const rawUrl = m[3] ?? "";
-			rebuilt += html.slice(cursor, start);
-			const ext = extname((rawUrl.split(/[?#]/)[0] ?? "").trim()).toLowerCase();
-			if (IMAGE_EXTENSIONS.has(ext) && !isExternalOrSpecialUrl(rawUrl)) {
-				const inlined = await inlineAssetUrl(deckRealRoot, htmlDir, rawUrl, assetCache, depMap, preOptimized);
-				rebuilt += inlined !== null ? `${attrName}=${quote}${inlined}${quote}` : full;
-			} else rebuilt += full;
-			cursor = start + full.length;
-		}
-		rebuilt += html.slice(cursor);
-		html = rebuilt;
-	}
-	if (options.stripScripts) html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+	options.signal?.throwIfAborted();
 	const result = {
 		found: true,
 		deckRelPath: normalizedDeck,
 		htmlRelPath,
-		slideCount: html.match(/class=(["'])[^"']*\bslide\b[^"']*\1/gi)?.length ?? 0,
-		html
+		...inspectDocument(doc, options.stripScripts)
 	};
-	setInlinedHtmlCache(cacheKey, {
+	if (cacheable) setInlinedHtmlCache(cacheKey, {
+		htmlDigest,
 		deps: [...depMap.entries()].map(([path, meta]) => ({
 			path,
 			...meta
@@ -1211,185 +1501,180 @@ async function readStandaloneDeckHtml(workspaceRoot, deckRelPath, options) {
 		signal: options?.signal
 	});
 }
-// src/host/compiler.ts
-const execFileAsync = promisify(execFile);
-function isSlideFragmentFilename(name) {
-	return !name.startsWith(".") && name.toLowerCase() !== "index.html" && /\.(?:html|htm|json)$/i.test(name);
+async function statIfPresent(path) {
+	try {
+		return await stat(path);
+	} catch (err) {
+		if (err.code === "ENOENT") return null;
+		throw err;
+	}
+}
+const assembly = z.looseObject({
+	ok: z.literal(true),
+	slide_count: z.int().positive(),
+	bytes: z.int().positive(),
+	effective_tokens: z.record(z.string(), z.string()),
+	canvas: z.object({
+		width: z.int().positive(),
+		height: z.int().positive(),
+		ratio: z.string()
+	})
+});
+const assemblies = /* @__PURE__ */ new Map();
+const digest = async (path) => createHash("sha256").update(await readFile(path)).digest("hex");
+async function sourceSnapshot(deck) {
+	const slides = await resolveConfinedWorkspacePath(deck, "web/slides");
+	if (!await statIfPresent(slides)) return null;
+	const names = (await readdir(slides)).filter((name) => !name.startsWith(".") && name.toLowerCase() !== "index.html" && /\.(html?|json)$/i.test(name)).sort();
+	if (!names.length) throw new Error("web/slides contains no fragments. Refusing to use an old index.");
+	const theme = await resolveConfinedWorkspacePath(deck, "web/theme.json");
+	const themeHash = await statIfPresent(theme) ? await digest(theme) : null;
+	const hash = createHash("sha256").update(JSON.stringify(["theme", themeHash]));
+	for (const name of names) {
+		const file = await resolveConfinedWorkspacePath(deck, join("web", "slides", name));
+		hash.update(JSON.stringify([
+			name,
+			(await stat(file)).mtimeMs,
+			await digest(file)
+		]));
+	}
+	return {
+		source: hash.digest("hex"),
+		slides,
+		theme: themeHash === null ? null : theme
+	};
 }
 async function maybeRebuildIndexFromSlides(options) {
-	const rawRoot = options.workspaceRoot ?? options.deckAbs;
-	const realRoot = await realpath(rawRoot);
-	const realDeckAbs = await realpath(options.deckAbs);
-	const deckRel = relative(realRoot, realDeckAbs);
-	if (deckRel.startsWith("..") || deckRel.includes(`..${sep}`)) throw new Error(`Deck path escapes workspace: "${options.deckAbs}"`);
-	const relJoin = (...parts) => deckRel === "" ? join(...parts) : join(deckRel, ...parts);
-	const htmlRel = options.htmlAbs === realRoot || options.htmlAbs.startsWith(`${realRoot}${sep}`) ? relative(realRoot, options.htmlAbs) : relative(rawRoot, options.htmlAbs);
-	const slidesDir = await resolveConfinedWorkspacePath(realRoot, relJoin("web", "slides"));
-	const themePath = await resolveConfinedWorkspacePath(realRoot, relJoin("web", "theme.json"));
-	const confinedHtmlAbs = await resolveConfinedWorkspacePath(realRoot, htmlRel);
-	const shellScript = join(options.scriptsDir, "deck_shell.py");
-	if (!existsSync(slidesDir) || !existsSync(shellScript)) return;
-	let entries;
-	try {
-		entries = (await readdir(slidesDir)).filter(isSlideFragmentFilename);
-	} catch {
-		return;
+	options.signal?.throwIfAborted();
+	const root = await realpath(options.workspaceRoot ?? options.deckAbs);
+	const deck = await realpath(options.deckAbs);
+	if (deck !== root && !deck.startsWith(`${root}${sep}`)) throw new Error("Deck path escapes workspace");
+	const prior = assemblies.get(deck);
+	assemblies.delete(deck);
+	await recoverDeckIfNeeded(deck);
+	const html = await resolveConfinedWorkspacePath(deck, "web/index.html");
+	const current = await sourceSnapshot(deck);
+	if (!current) {
+		if (options.force) throw new Error("Missing web/slides directory");
+		return null;
 	}
-	if (entries.length === 0) return;
-	let htmlMtimeMs = 0;
-	if (existsSync(confinedHtmlAbs)) try {
-		htmlMtimeMs = (await stat(confinedHtmlAbs)).mtimeMs;
-	} catch {
-		htmlMtimeMs = 0;
+	if (!options.force && prior?.source === current.source && (await statIfPresent(html))?.isFile() && prior.index === await digest(html)) {
+		assemblies.set(deck, prior);
+		return null;
 	}
-	let newestSrcMs = 0;
+	const bin = typeof options.pythonBin === "function" ? await options.pythonBin() : options.pythonBin;
+	if (!bin) throw new Error("Python 3.10+ required to rebuild web/index.html");
+	const candidate = join(dirname(html), `.deck-${randomUUID()}.html`);
 	try {
-		newestSrcMs = (await stat(slidesDir)).mtimeMs;
-	} catch {}
-	for (const name of entries) try {
-		const m = (await stat(join(slidesDir, name))).mtimeMs;
-		if (m > newestSrcMs) newestSrcMs = m;
-	} catch {}
-	if (existsSync(themePath)) try {
-		const m = (await stat(themePath)).mtimeMs;
-		if (m > newestSrcMs) newestSrcMs = m;
-	} catch {}
-	if (htmlMtimeMs > 0 && newestSrcMs <= htmlMtimeMs) return;
-	const resolvedBin = typeof options.pythonBin === "function" ? await options.pythonBin() : options.pythonBin;
-	if (resolvedBin === null || resolvedBin === "") return;
-	const args = [
-		shellScript,
-		"--slides-dir",
-		slidesDir,
-		"--out",
-		confinedHtmlAbs,
-		"--json"
-	];
-	if (existsSync(themePath)) args.push("--theme", themePath);
-	await execFileAsync(resolvedBin, args, {
-		cwd: options.deckAbs,
-		timeout: 6e4,
-		maxBuffer: 4194304,
-		signal: options.signal
-	});
-}
-function toPosix(p) {
-	return p.split(sep).join("/");
-}
-function trimLog(text, maxChars = 4e3) {
-	if (text.length <= maxChars) return text;
-	return `…(truncated)\n${text.slice(-maxChars)}`;
+		const args = [
+			"--slides-dir",
+			current.slides,
+			"--out",
+			candidate
+		];
+		if (current.theme) args.push("--theme", current.theme);
+		const { result, exitCode } = await runCli(bin, join(options.scriptsDir, "deck_shell.py"), args, deck, { signal: options.signal });
+		const data = assembly.parse(result);
+		if (data.bytes !== (await stat(candidate)).size) throw new Error("Incomplete HTML candidate");
+		const index = await digest(candidate);
+		if ((await sourceSnapshot(deck))?.source !== current.source) throw new Error("Slide sources changed during assembly. Retry before consuming the deck.");
+		options.signal?.throwIfAborted();
+		await rename(candidate, html);
+		assemblies.set(deck, {
+			source: current.source,
+			index
+		});
+		if (assemblies.size > 128) assemblies.delete(assemblies.keys().next().value);
+		return {
+			...data,
+			exitCode,
+			out: html
+		};
+	} finally {
+		await rm(candidate, { force: true });
+	}
 }
 async function compileDeckToPptx(options) {
 	const started = Date.now();
-	const root = assertAbsoluteWorkspace(options.workspaceRoot);
-	const realRoot = await realpath(root);
-	const normalizedDeckRel = options.deckRelPath.trim() === "" ? "." : options.deckRelPath.trim();
-	const deckAbs = normalizedDeckRel === "." ? realRoot : await resolveConfinedWorkspacePath(realRoot, normalizedDeckRel);
-	const htmlAbs = await resolveConfinedWorkspacePath(realRoot, normalizedDeckRel === "." ? "web/index.html" : `${normalizedDeckRel.replace(/\/+$/, "")}/web/index.html`);
-	const defaultOutRel = normalizedDeckRel === "." ? "dist/deck.pptx" : `${normalizedDeckRel.replace(/\/+$/, "")}/dist/deck.pptx`;
-	const outAbs = await resolveConfinedWorkspacePath(realRoot, options.outRelPath !== void 0 && options.outRelPath.trim() !== "" ? options.outRelPath.trim() : defaultOutRel);
-	const pptxRelPath = toPosix(relative(realRoot, outAbs));
-	const scriptPath = join(options.assets.scriptsDir, "html_to_pptx.py");
-	if (!existsSync(scriptPath)) return {
-		ok: false,
-		deckRelPath: normalizedDeckRel,
-		htmlPath: htmlAbs,
-		outPath: outAbs,
-		pptxRelPath,
-		durationMs: Date.now() - started,
-		stdout: "",
-		stderr: "",
-		error: `Missing compiler script: ${scriptPath}`
+	const root = await realpath(assertAbsoluteWorkspace(options.workspaceRoot));
+	const deckRelPath = options.deckRelPath.trim() || ".";
+	const deckAbs = await resolveConfinedWorkspacePath(root, deckRelPath);
+	const htmlPath = await resolveConfinedWorkspacePath(deckAbs, "web/index.html");
+	const outPath = await resolveConfinedWorkspacePath(root, options.outRelPath ?? join(deckRelPath, "dist/deck.pptx"));
+	if (!/\.pptx$/i.test(outPath)) throw new Error("outRelPath must end in .pptx");
+	const common = {
+		deckRelPath,
+		htmlPath,
+		outPath,
+		pptxRelPath: relative(root, outPath).split(sep).join("/")
 	};
-	const py = await resolveBestPython(options.assets, options.signal);
-	if (py === null) return {
-		ok: false,
-		deckRelPath: normalizedDeckRel,
-		htmlPath: htmlAbs,
-		outPath: outAbs,
-		pptxRelPath,
-		durationMs: Date.now() - started,
-		stdout: "",
-		stderr: "",
-		error: "Python 3.10+ runtime not found. Run oil_slide_doctor for details."
-	};
+	const candidate = join(dirname(outPath), `.compile-${randomUUID()}.pptx`);
 	try {
+		const py = await resolveBestPython(options.assets, options.signal);
+		if (!py) throw new Error("Python 3.10+ required. Run oil_slide_doctor.");
 		await maybeRebuildIndexFromSlides({
 			pythonBin: py.bin,
 			scriptsDir: options.assets.scriptsDir,
 			deckAbs,
-			htmlAbs,
-			workspaceRoot: realRoot,
+			htmlAbs: htmlPath,
+			workspaceRoot: root,
 			signal: options.signal
 		});
-	} catch (error) {
-		const err = error;
-		return {
-			ok: false,
-			deckRelPath: normalizedDeckRel,
-			htmlPath: htmlAbs,
-			outPath: outAbs,
-			pptxRelPath,
-			durationMs: Date.now() - started,
-			stdout: trimLog(err.stdout ?? ""),
-			stderr: trimLog(err.stderr ?? ""),
-			error: `Failed to rebuild web/index.html from web/slides/: ${err.message}`
-		};
-	}
-	if (!existsSync(htmlAbs)) return {
-		ok: false,
-		deckRelPath: normalizedDeckRel,
-		htmlPath: htmlAbs,
-		outPath: outAbs,
-		pptxRelPath,
-		durationMs: Date.now() - started,
-		stdout: "",
-		stderr: "",
-		error: `Missing HTML deck entry: ${htmlAbs}`
-	};
-	await mkdir(dirname(outAbs), { recursive: true });
-	try {
-		const { stdout, stderr } = await execFileAsync(py.bin, [
-			scriptPath,
+		if (!(await statIfPresent(htmlPath))?.isFile()) throw new Error(`Missing HTML deck entry: ${htmlPath}`);
+		await resolveConfinedWorkspacePath(deckAbs, "notes/speaker-notes.md");
+		await mkdir(dirname(outPath), { recursive: true });
+		const { result, stderr, exitCode } = await runCli(py.bin, join(options.assets.scriptsDir, "html_to_pptx.py"), [
 			"--html",
-			htmlAbs,
+			htmlPath,
 			"--out",
-			outAbs,
+			candidate,
 			"--audit"
-		], {
-			cwd: deckAbs,
-			timeout: 18e4,
-			maxBuffer: 8388608,
-			signal: options.signal
+		], deckAbs, {
+			signal: options.signal,
+			timeout: 3e5
 		});
+		const data = z.looseObject({
+			audit: z.looseObject({
+				ok: z.literal(true),
+				issues: z.array(z.string()).length(0)
+			}),
+			bytes: z.int().positive(),
+			slide_count: z.int().positive()
+		}).parse(result);
+		if ((await stat(candidate)).size !== data.bytes) throw new Error("Incomplete PPTX candidate");
+		options.signal?.throwIfAborted();
+		await rename(candidate, outPath);
 		return {
+			...common,
 			ok: true,
-			deckRelPath: normalizedDeckRel,
-			htmlPath: htmlAbs,
-			outPath: outAbs,
-			pptxRelPath,
+			exitCode,
 			durationMs: Date.now() - started,
-			stdout: trimLog(stdout),
-			stderr: trimLog(stderr)
+			stdout: JSON.stringify({
+				...data,
+				out: outPath,
+				audit: {
+					...data.audit,
+					pptx_path: outPath
+				}
+			}),
+			stderr
 		};
-	} catch (error) {
-		const err = error;
+	} catch (err) {
+		options.signal?.throwIfAborted();
 		return {
+			...common,
 			ok: false,
-			deckRelPath: normalizedDeckRel,
-			htmlPath: htmlAbs,
-			outPath: outAbs,
-			pptxRelPath,
 			durationMs: Date.now() - started,
-			stdout: trimLog(err.stdout ?? ""),
-			stderr: trimLog(err.stderr ?? ""),
-			error: err.message
+			exitCode: err instanceof CliFailure ? err.exitCode : null,
+			stdout: err instanceof CliFailure ? JSON.stringify(err.receipt) : "",
+			stderr: err instanceof CliFailure ? err.stderr : "",
+			error: err instanceof Error ? err.message : String(err)
 		};
+	} finally {
+		await rm(candidate, { force: true });
 	}
 }
-// src/shared/schemas.ts
-const emptyRequestSchema = z.object({});
+const emptyRequestSchema = z.strictObject({});
 const brandAssetsResultSchema = z.object({
 	markDataUrl: z.string(),
 	emptyDeckCobaltDataUrl: z.string().default("")
@@ -1424,12 +1709,12 @@ const deckSummarySchema = z.object({
 	pptxStale: z.boolean(),
 	updatedAt: z.string()
 });
-const scanDecksRequestSchema = z.object({ workspaceRoot: z.string().optional() });
+const scanDecksRequestSchema = z.strictObject({ workspaceRoot: z.string().optional() });
 const scanDecksResultSchema = z.object({
 	workspaceRoot: z.string().nullable(),
 	decks: z.array(deckSummarySchema)
 });
-const deckHtmlPreviewRequestSchema = z.object({
+const deckHtmlPreviewRequestSchema = z.strictObject({
 	workspaceRoot: z.string().optional(),
 	deckRelPath: z.string()
 });
@@ -1441,7 +1726,7 @@ const deckHtmlPreviewResultSchema = z.object({
 	html: z.string(),
 	error: z.string().optional()
 });
-const workspaceImageRequestSchema = z.object({
+const workspaceImageRequestSchema = z.strictObject({
 	workspaceRoot: z.string().optional(),
 	relPath: z.string().min(1),
 	maxWidth: z.number().int().min(64).max(4096).optional(),
@@ -1454,10 +1739,10 @@ const workspaceImageResultSchema = z.object({
 	dataUrl: z.string(),
 	error: z.string().optional()
 });
-const compileDeckPptxRequestSchema = z.object({
+const compileDeckPptxRequestSchema = z.strictObject({
 	workspaceRoot: z.string().optional(),
 	deckRelPath: z.string(),
-	outRelPath: z.string().optional()
+	outRelPath: z.string().trim().regex(/\.pptx$/i).optional()
 });
 const compileDeckPptxResultSchema = z.object({
 	ok: z.boolean(),
@@ -1466,11 +1751,12 @@ const compileDeckPptxResultSchema = z.object({
 	outPath: z.string(),
 	pptxRelPath: z.string(),
 	durationMs: z.number(),
+	exitCode: z.int().nullable().optional(),
 	stdout: z.string(),
 	stderr: z.string(),
 	error: z.string().optional()
 });
-const doctorRequestSchema = z.object({ workspaceRoot: z.string().optional() });
+const doctorRequestSchema = z.strictObject({ workspaceRoot: z.string().optional() });
 const doctorCheckSchema = z.object({
 	id: z.string(),
 	label: z.string(),
@@ -1493,7 +1779,7 @@ const previewSignalSchema = z.object({
 	workspaceRoot: z.string().nullable(),
 	emittedAt: z.string()
 });
-const waitPreviewSignalRequestSchema = z.object({
+const waitPreviewSignalRequestSchema = z.strictObject({
 	afterSeq: z.number().int().min(-1),
 	timeoutMs: z.number().int().min(100).max(3e4).optional()
 });
@@ -1508,7 +1794,6 @@ const doctorReportSchema = z.object({
 	skillDir: z.string(),
 	checks: z.array(doctorCheckSchema)
 });
-// src/shared/remote-contract.ts
 const PACKAGE_NAME = "dsh-oil-slide";
 const REMOTE_NAMESPACE = "oilSlide";
 function codec(typeSymbol, schema) {
@@ -1544,7 +1829,6 @@ function invocation(method, request, result) {
 	};
 }
 invocation("getBrandAssets", emptyRequestSchema, brandAssetsResultSchema), invocation("scanDecks", scanDecksRequestSchema, scanDecksResultSchema), invocation("getDeckHtmlPreview", deckHtmlPreviewRequestSchema, deckHtmlPreviewResultSchema), invocation("getStandaloneDeckHtml", deckHtmlPreviewRequestSchema, deckHtmlPreviewResultSchema), invocation("getWorkspaceImageDataUrl", workspaceImageRequestSchema, workspaceImageResultSchema), invocation("compileDeckPptx", compileDeckPptxRequestSchema, compileDeckPptxResultSchema), invocation("runDoctor", doctorRequestSchema, doctorReportSchema), invocation("waitForPreviewSignal", waitPreviewSignalRequestSchema, waitPreviewSignalResultSchema);
-// src/host/service.ts
 var OilSlideService = class extends TypertRemoteService {
 	hostCtx;
 	assets;
@@ -1631,53 +1915,46 @@ var OilSlideService = class extends TypertRemoteService {
 		};
 	}
 	async ensureFreshDeckIndex(workspaceRoot, deckRelPath, signal) {
+		const root = await realpath(assertAbsoluteWorkspace(workspaceRoot));
+		const deckAbs = await resolveConfinedWorkspacePath(root, deckRelPath.trim() || ".");
+		const htmlAbs = await resolveConfinedWorkspacePath(deckAbs, "web/index.html");
+		await maybeRebuildIndexFromSlides({
+			pythonBin: () => resolvePythonBinFast(this.assets, signal),
+			scriptsDir: this.assets.scriptsDir,
+			deckAbs,
+			htmlAbs,
+			workspaceRoot: root,
+			signal
+		});
+	}
+	async readCurrentHtml(request, reader, signal) {
+		const workspaceRoot = this.resolveWorkspaceRoot(request.workspaceRoot);
 		try {
-			const root = assertAbsoluteWorkspace(workspaceRoot);
-			const realRoot = await realpath(root);
-			const normalizedDeckRel = deckRelPath.trim() === "" ? "." : deckRelPath.trim();
-			const deckAbs = normalizedDeckRel === "." ? realRoot : await resolveConfinedWorkspacePath(realRoot, normalizedDeckRel);
-			const htmlAbs = await resolveConfinedWorkspacePath(realRoot, normalizedDeckRel === "." ? "web/index.html" : `${normalizedDeckRel.replace(/\/+$/, "")}/web/index.html`);
-			await maybeRebuildIndexFromSlides({
-				pythonBin: () => resolvePythonBinFast(this.assets, signal),
-				scriptsDir: this.assets.scriptsDir,
-				deckAbs,
-				htmlAbs,
-				workspaceRoot: realRoot,
-				signal
+			if (workspaceRoot === null) throw new Error("No workspaceRoot available");
+			return await withDeckAccess(await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || "."), signal, async () => {
+				await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
+				return reader(workspaceRoot, request.deckRelPath, {
+					assets: this.assets,
+					signal
+				});
 			});
-		} catch {}
+		} catch (error) {
+			signal?.throwIfAborted();
+			return {
+				found: false,
+				deckRelPath: request.deckRelPath,
+				htmlRelPath: "",
+				slideCount: 0,
+				html: "",
+				error: error instanceof Error ? error.message : String(error)
+			};
+		}
 	}
-	async getDeckHtmlPreview(request, signal) {
-		const workspaceRoot = this.resolveWorkspaceRoot(request.workspaceRoot);
-		if (workspaceRoot === null) return {
-			found: false,
-			deckRelPath: request.deckRelPath,
-			htmlRelPath: "",
-			slideCount: 0,
-			html: "",
-			error: "No workspaceRoot available"
-		};
-		await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
-		return readDeckHtmlPreview(workspaceRoot, request.deckRelPath, {
-			assets: this.assets,
-			signal
-		});
+	getDeckHtmlPreview(request, signal) {
+		return this.readCurrentHtml(request, readDeckHtmlPreview, signal);
 	}
-	async getStandaloneDeckHtml(request, signal) {
-		const workspaceRoot = this.resolveWorkspaceRoot(request.workspaceRoot);
-		if (workspaceRoot === null) return {
-			found: false,
-			deckRelPath: request.deckRelPath,
-			htmlRelPath: "",
-			slideCount: 0,
-			html: "",
-			error: "No workspaceRoot available"
-		};
-		await this.ensureFreshDeckIndex(workspaceRoot, request.deckRelPath, signal);
-		return readStandaloneDeckHtml(workspaceRoot, request.deckRelPath, {
-			assets: this.assets,
-			signal
-		});
+	getStandaloneDeckHtml(request, signal) {
+		return this.readCurrentHtml(request, readStandaloneDeckHtml, signal);
 	}
 	async getWorkspaceImageDataUrl(request, signal) {
 		const workspaceRoot = this.resolveWorkspaceRoot(request.workspaceRoot);
@@ -1698,13 +1975,13 @@ var OilSlideService = class extends TypertRemoteService {
 	async compileDeckPptx(request, signal) {
 		const workspaceRoot = this.resolveWorkspaceRoot(request.workspaceRoot);
 		if (workspaceRoot === null) throw new Error("No workspaceRoot available for compiling PPTX.");
-		return compileDeckToPptx({
+		return withDeckAccess(await resolveConfinedWorkspacePath(workspaceRoot, request.deckRelPath.trim() || "."), signal, () => compileDeckToPptx({
 			assets: this.assets,
 			workspaceRoot,
 			deckRelPath: request.deckRelPath,
 			outRelPath: request.outRelPath,
 			signal
-		});
+		}));
 	}
 	async runDoctor(_request = {}, signal) {
 		return runEnvironmentDoctor({
@@ -1714,7 +1991,6 @@ var OilSlideService = class extends TypertRemoteService {
 		});
 	}
 };
-// src/host/skillProvider.ts
 const OIL_SLIDE_PROVIDER_NAME = "oil-slide";
 const DEFAULT_DESCRIPTION = "创建有设计感的演示文稿与图文卡片（16:9/3:4/9:16/1:1），覆盖品牌调研、视觉生图、可编辑 HTML 核验、旧 PPT 翻新与按需原生 PPTX 交付。";
 function parseSkillMarkdown(raw) {
@@ -1749,13 +2025,13 @@ function parseSkillMarkdown(raw) {
 }
 const DSH_PLUGIN_APPENDIX = `
 
-## DeepSeek Harness 插件工具与宿主适配（dsh-oil-slide）
+## DeepSeek Harness 工具
 
-- **反问工具映射**：需要前期澄清少量关键前提时，使用宿主原生 \`ask_user_question\` 工具结构化提问，无需长段文字追问。
-- **生图执行路径**：DSH 插件本身不内置专有生图工具；按 \`oil_slide_doctor\` 检测到的本机环境，通过终端执行 \`node <skillDir>/scripts/oiloil-image.mjs image ...\`（未登录时运行 \`node <skillDir>/scripts/oiloil-image.mjs login\`，或调用宿主自带/已安装的生图工具）产出阶段一 \`assets/reference/s1..sN.png\`；若未登录且无宿主生图工具，自动退回「仅提示词」交付。
-- **自动展开右侧预览栏（重要）**：每当生成或更新参考设计稿（如 \`s1.png\` / \`deck-2x2.png\`）、组装或更新 \`web/index.html\`、或导出 \`.pptx\` 后，**必须立即调用 \`oil_slide_open_preview\`**（传入 \`deckRelPath\` 和 \`tab: "reference"\` 或 \`"canvas"\`），自动展开并刷新右侧 Oil Slide 预览面板给用户查看。
-- 执行脚本前若不确定本机依赖，可调用 \`oil_slide_doctor\` 检查 Python 3.10+、Pillow、python-pptx、Playwright/Chromium 与生图凭据状态。
-- 需要将 \`web/index.html\` 编译为原生可编辑 \`.pptx\` 时，可直接调用 \`oil_slide_compile_pptx\`（支持 \`background: true\` 托管至后台任务，完成后会自动刷新右侧预览）。
+- 用 oil_slide_doctor 检查本机依赖。生图优先用宿主已有工具，随附 CLI 的登录状态仅作提示。
+- 新稿用 Contract 2。用 oil_slide_assemble 装配并查看 effective_tokens。组装失败即停，不消费旧索引。
+- oil_slide_verify 核验 HTML。分别看 verdict、delivery_ok、html.chrome_issues 和未执行项。需要原生文件时调用 oil_slide_compile_pptx，后台任务须等完成。
+- 调整页序用 oil_slide_manage_slides 并核对未绑定页码。填图先用 oil_slide_media_slot 的 list 获取槽位。单页编辑和动效保留 data-oil-owned="chrome"，共享项统一在主题中调整。
+- 插件写入成功后自动刷新。通过其他方式更新文件时用 oil_slide_open_preview 请求刷新，设计稿选 reference，画布选 canvas。
 `;
 function createOilSlideSkillProvider(assets) {
 	const resourceBase = {
@@ -1802,7 +2078,179 @@ function registerOilSlideSkill(ctx, assets) {
 	const provider = createOilSlideSkillProvider(assets);
 	return ctx.skills.registerProvider(() => provider);
 }
-// src/host/tools.ts
+const verifySchema = z.object({
+	ok: z.boolean(),
+	verification_ok: z.boolean(),
+	structural_ok: z.boolean(),
+	delivery_ok: z.boolean(),
+	verdict: z.enum(["pass", "fail"]),
+	slide_count: z.int().positive(),
+	canvas: z.object({
+		width: z.int().positive(),
+		height: z.int().positive()
+	}),
+	html: z.object({
+		issues: z.array(z.string()),
+		chrome_issues: z.array(z.unknown())
+	}),
+	skipped_checks: z.array(z.unknown()),
+	degraded_checks: z.array(z.unknown()),
+	soft_issues: z.array(z.unknown())
+});
+const manageSchema = z.looseObject({
+	ok: z.literal(true),
+	order: z.array(z.int().positive()).nonempty(),
+	remaining_count: z.int().positive(),
+	deleted: z.array(z.int().positive()),
+	layer: z.enum(["slides", "draft"]),
+	action: z.enum(["delete", "reorder"])
+});
+async function mediaArgs(root, deck, input) {
+	if (input.action === "list") {
+		if (Object.keys(input).some((key) => !["kind", "action"].includes(key))) throw new Error("list takes no slot options");
+		return [deck, "--list"];
+	}
+	if (!input.slide || !input.slot || input.slide < 1 || input.slot < 1) throw new Error("Expected positive slide and slot");
+	const args = [
+		deck,
+		"--slide",
+		String(input.slide),
+		"--slot",
+		String(input.slot)
+	];
+	if (input.action === "clear") {
+		if (input.imageRelPath !== void 0 || input.fit !== void 0 || input.position !== void 0) throw new Error("clear accepts only slide and slot");
+		return [...args, "--clear"];
+	}
+	if (!input.imageRelPath?.trim()) throw new Error("fill requires imageRelPath");
+	const image = await resolveConfinedWorkspacePath(root, input.imageRelPath);
+	if (input.fit) args.push("--fit", input.fit);
+	if (input.position !== void 0) args.push("--position", input.position);
+	return [
+		...args,
+		"--image",
+		image
+	];
+}
+async function runDeckAction(assets, root, rel, action, signal) {
+	try {
+		signal?.throwIfAborted();
+		const deck = await resolveConfinedWorkspacePath(root, rel);
+		return await withDeckAccess(deck, signal, () => execute(assets, root, deck, action, signal));
+	} catch (err) {
+		signal?.throwIfAborted();
+		return {
+			...err instanceof CliFailure ? err.receipt : {},
+			ok: false,
+			exitCode: err instanceof CliFailure ? err.exitCode : null,
+			...action.kind === "verify" ? {
+				verdict: "not_run",
+				structural_ok: false,
+				verification_ok: false,
+				delivery_ok: false
+			} : {},
+			error: err instanceof Error ? err.message : String(err)
+		};
+	}
+}
+async function execute(assets, root, deck, action, signal) {
+	const confined = (path) => resolveConfinedWorkspacePath(deck, path);
+	const bin = action.kind === "verify" ? (await resolveBestPython(assets, signal))?.bin : await resolvePythonBinFast(assets, signal);
+	if (!bin) throw new Error("Python 3.10+ required. Run oil_slide_doctor.");
+	const run = (script, args) => runCli(bin, join(assets.scriptsDir, script), args, deck, {
+		signal,
+		timeout: 3e5,
+		maxBuffer: 64 * 1024 ** 2
+	});
+	if (action.kind === "manage") {
+		signal?.throwIfAborted();
+		const args = [
+			"--deck",
+			deck,
+			"--layer",
+			action.layer,
+			"--action",
+			action.action
+		];
+		if (action.slides !== void 0) args.push("--slides", ...action.slides.map(String));
+		if (action.order !== void 0) args.push("--order", ...action.order.map(String));
+		const { result, exitCode } = await run("manage_slides.py", args);
+		const data = manageSchema.parse(result);
+		if (data.layer !== action.layer || data.action !== action.action || data.order.length !== data.remaining_count) throw new Error("Inconsistent page order receipt");
+		if (action.layer === "slides") z.object({
+			page_numbers: z.object({
+				projected: z.int().nonnegative(),
+				unbound: z.array(z.unknown())
+			}),
+			orphaned_rules: z.int().nonnegative()
+		}).parse(result);
+		else z.object({
+			archived: z.array(z.string()),
+			overview_refreshed: z.literal(true)
+		}).parse(result);
+		return {
+			...data,
+			exitCode
+		};
+	}
+	const htmlAbs = await confined("web/index.html");
+	const media = action.kind === "media" ? await mediaArgs(root, deck, action) : null;
+	const built = await maybeRebuildIndexFromSlides({
+		deckAbs: deck,
+		htmlAbs,
+		pythonBin: bin,
+		scriptsDir: assets.scriptsDir,
+		workspaceRoot: root,
+		signal,
+		force: action.kind === "assemble"
+	});
+	if (action.kind === "assemble") {
+		if (!built) throw new Error("No fragments assembled");
+		return built;
+	}
+	if (action.kind === "media" && media) {
+		await confined("assets/media");
+		const { result, exitCode } = await run("fill_media_slot.py", media);
+		if (action.action === "list") z.object({
+			slots: z.array(z.unknown()),
+			canvas_width: z.int().positive(),
+			canvas_height: z.int().positive()
+		}).parse(result);
+		else z.object({
+			action: z.literal(action.action),
+			slot: z.object({
+				slide: z.literal(action.slide),
+				slot: z.literal(action.slot),
+				status: z.literal(action.action === "fill" ? "filled" : "empty")
+			})
+		}).parse(result);
+		return {
+			...result,
+			ok: true,
+			exitCode
+		};
+	}
+	const output = await confined("verify");
+	await Promise.all([
+		"verify/shots",
+		"verify/audit-report.json",
+		"assets/reference"
+	].map(confined));
+	const { result, exitCode } = await run("verify_deck.py", [
+		"--html",
+		htmlAbs,
+		"--skip-pptx",
+		"--out-dir",
+		output
+	]);
+	const data = verifySchema.parse(result);
+	if (data.ok !== data.verification_ok || data.structural_ok !== (data.verdict === "pass") || data.ok !== (exitCode === 0) || data.ok && !data.structural_ok) throw new Error("Inconsistent verification report");
+	return {
+		...data,
+		exitCode,
+		report: "verify/audit-report.json"
+	};
+}
 const JSON_VALUE = { type: "json" };
 function asJson(value) {
 	return JSON.parse(JSON.stringify(value));
@@ -1827,7 +2275,142 @@ function presentCall(title, kind, rawInput) {
 }
 function registerOilSlideTools(ctx, service) {
 	const disposers = [];
-	disposers.push(ctx.tools.register(defineTool({
+	const register = (tool) => {
+		Object.assign(tool.parameters, { additionalProperties: false });
+		return ctx.tools.register(tool);
+	};
+	const target = {
+		deckRelPath: {
+			type: "string",
+			description: "Workspace-relative deck folder. Defaults to '.'."
+		},
+		workspaceRoot: {
+			type: "string",
+			description: "Absolute workspace override. Defaults to the session directory."
+		}
+	};
+	const output = {
+		schema: JSON_VALUE,
+		render: (_args, value) => [{
+			type: "text",
+			text: JSON.stringify(value)
+		}]
+	};
+	async function invoke(args, exec, action) {
+		const workspaceRoot = service.resolveWorkspaceRoot(resolveSessionWorkspace(ctx, exec, args.workspaceRoot));
+		if (!workspaceRoot) throw new Error("No workspace available");
+		const deckRelPath = args.deckRelPath?.trim() || ".";
+		const result = await runDeckAction(service.assets, workspaceRoot, deckRelPath, action, exec.signal);
+		if (result.ok && action.kind !== "verify" && !(action.kind === "media" && action.action === "list")) {
+			const tab = action.kind === "manage" && action.layer === "draft" ? "reference" : "canvas";
+			service.notifyPreview({
+				workspaceRoot,
+				deckRelPath,
+				tab
+			});
+		}
+		return asJson(result);
+	}
+	disposers.push(register(defineTool({
+		name: "oil_slide_assemble",
+		description: "Rebuild web/index.html from web/slides and optional web/theme.json. Contract 2 rejects unknown keys. Returns canvas and effective_tokens.",
+		parameters: target,
+		output,
+		timeoutMs: 9e4,
+		presentCall: (args) => presentCall("组装幻灯片", "execute", args),
+		execute: (args, exec) => invoke(args, exec, { kind: "assemble" })
+	})), register(defineTool({
+		name: "oil_slide_verify",
+		description: "Verify all HTML slides in Chromium. Read verdict, delivery_ok, html.chrome_issues and soft_issues separately. No PPTX check.",
+		parameters: target,
+		output,
+		timeoutMs: 42e4,
+		presentCall: (args) => presentCall("核验 HTML 幻灯片", "execute", args),
+		execute: (args, exec) => invoke(args, exec, { kind: "verify" })
+	})), register(defineTool({
+		name: "oil_slide_manage_slides",
+		description: "Delete or reorder one layer by 1-based page number. For slides inspect page_numbers.unbound and orphaned_rules. Draft deletions are archived.",
+		parameters: {
+			...target,
+			layer: {
+				type: "string",
+				enum: ["draft", "slides"],
+				required: true
+			},
+			action: {
+				type: "string",
+				enum: ["delete", "reorder"],
+				required: true
+			},
+			slides: {
+				type: "array",
+				items: { type: "integer" },
+				description: "Delete only. Distinct pages to remove. Keep at least one."
+			},
+			order: {
+				type: "array",
+				items: { type: "integer" },
+				description: "Reorder only. Complete permutation of current pages."
+			}
+		},
+		output,
+		timeoutMs: 36e4,
+		presentCall: (args) => presentCall("调整页序", "execute", args),
+		execute: ({ workspaceRoot, deckRelPath, ...args }, exec) => invoke({
+			workspaceRoot,
+			deckRelPath
+		}, exec, {
+			kind: "manage",
+			...args
+		})
+	})), register(defineTool({
+		name: "oil_slide_media_slot",
+		description: "List editable media slots or fill/clear one. Use slide and slot from list. Shared chrome is protected.",
+		parameters: {
+			...target,
+			action: {
+				type: "string",
+				enum: [
+					"list",
+					"fill",
+					"clear"
+				],
+				required: true
+			},
+			slide: {
+				type: "integer",
+				description: "Required for fill/clear."
+			},
+			slot: {
+				type: "integer",
+				description: "Required for fill/clear."
+			},
+			imageRelPath: {
+				type: "string",
+				description: "Required for fill. Workspace-relative raster file."
+			},
+			fit: {
+				type: "string",
+				enum: ["contain", "cover"],
+				description: "Fill only."
+			},
+			position: {
+				type: "string",
+				description: "Fill only. CSS object-position, e.g. 50% 50%."
+			}
+		},
+		output,
+		timeoutMs: 42e4,
+		presentCall: (args) => presentCall("管理图片槽位", "execute", args),
+		execute: ({ workspaceRoot, deckRelPath, ...args }, exec) => invoke({
+			workspaceRoot,
+			deckRelPath
+		}, exec, {
+			kind: "media",
+			...args
+		})
+	})));
+	disposers.push(register(defineTool({
 		name: "oil_slide_doctor",
 		description: "Check local Oil Slide (oil-slide) environment readiness: Python 3.10+, Pillow, python-pptx, Playwright/Chromium, oil-slide scripts, and Oil Slide image login availability (optional when host provides an image tool).",
 		parameters: {},
@@ -1850,21 +2433,15 @@ function registerOilSlideTools(ctx, service) {
 		presentCall: (args) => presentCall("Oil Slide 环境体检", "other", args),
 		execute: (_args, exec) => service.runDoctor({}, exec.signal).then(asJson)
 	})));
-	disposers.push(ctx.tools.register(defineTool({
+	disposers.push(register(defineTool({
 		name: "oil_slide_compile_pptx",
+		timeoutMs: 42e4,
 		description: "Compile a deck's web/index.html into an editable native PowerPoint (.pptx) using oil-slide/scripts/html_to_pptx.py --audit. Supports optional background execution via DSH jobs.",
 		parameters: {
-			deckRelPath: {
-				type: "string",
-				description: "Deck directory path relative to the workspace root (e.g. '.' or 'decks/my-deck'). Defaults to '.'."
-			},
+			...target,
 			outRelPath: {
 				type: "string",
 				description: "Optional output .pptx path relative to the workspace root. Defaults to '<deckRelPath>/dist/deck.pptx'."
-			},
-			workspaceRoot: {
-				type: "string",
-				description: "Optional absolute workspace directory override."
 			},
 			background: {
 				type: "boolean",
@@ -1881,7 +2458,7 @@ function registerOilSlideTools(ctx, service) {
 				}];
 				if (res.ok) return [{
 					type: "text",
-					text: `Compiled PPTX successfully: ${res.pptxRelPath ?? "dist/deck.pptx"} (${res.durationMs ?? 0}ms). You can deliver it to the user with present.`
+					text: `Compiled PPTX successfully: ${res.pptxRelPath ?? "dist/deck.pptx"} (${res.durationMs ?? 0}ms). Native audit passed. Visual parity is separate.`
 				}];
 				return [{
 					type: "text",
@@ -1963,14 +2540,11 @@ function registerOilSlideTools(ctx, service) {
 			return asJson(compiled);
 		}
 	})));
-	disposers.push(ctx.tools.register(defineTool({
+	disposers.push(register(defineTool({
 		name: "oil_slide_open_preview",
-		description: "Expand the right-sidebar Oil Slide preview panel in DeepSeek Harness and refresh the deck view (switching to 'reference' for Stage-1 design drafts or 'canvas' for the live 16:9 HTML deck). Call this immediately after generating or updating reference images, HTML slides, or PPTX.",
+		description: "Expand the right-sidebar Oil Slide preview panel in DeepSeek Harness and refresh the deck view (switching to 'reference' for Stage-1 design drafts or 'canvas' for the live HTML deck). Call this immediately after generating or updating reference images, HTML slides, or PPTX.",
 		parameters: {
-			deckRelPath: {
-				type: "string",
-				description: "Deck directory path relative to the workspace root (e.g. 'decks/my-deck' or '.'). Optional."
-			},
+			...target,
 			tab: {
 				type: "string",
 				enum: [
@@ -1979,10 +2553,6 @@ function registerOilSlideTools(ctx, service) {
 					"canvas"
 				],
 				description: "Preferred view tab: 'reference' for design draft images, 'canvas' for live HTML slides, or 'auto'. Defaults to 'auto'."
-			},
-			workspaceRoot: {
-				type: "string",
-				description: "Optional absolute workspace directory override."
 			}
 		},
 		isConcurrencySafe: () => true,
@@ -1992,7 +2562,7 @@ function registerOilSlideTools(ctx, service) {
 				const sig = value;
 				return [{
 					type: "text",
-					text: `Opened Oil Slide right-sidebar preview${sig.deckRelPath ? ` (${sig.deckRelPath})` : ""} on tab=${sig.tab ?? "auto"}.`
+					text: `Requested Oil Slide right-sidebar preview${sig.deckRelPath ? ` (${sig.deckRelPath})` : ""} on tab=${sig.tab ?? "auto"}.`
 				}];
 			}
 		},
@@ -2000,8 +2570,7 @@ function registerOilSlideTools(ctx, service) {
 		async execute(args, exec) {
 			const workspaceRoot = resolveSessionWorkspace(ctx, exec, typeof args.workspaceRoot === "string" ? args.workspaceRoot : void 0);
 			const deckRelPath = typeof args.deckRelPath === "string" && args.deckRelPath.trim() !== "" ? args.deckRelPath.trim() : null;
-			const rawTab = typeof args.tab === "string" ? args.tab : "auto";
-			const tab = rawTab === "reference" || rawTab === "canvas" ? rawTab : "auto";
+			const tab = args.tab ?? "auto";
 			return asJson({
 				ok: true,
 				...service.notifyPreview({
@@ -2014,12 +2583,11 @@ function registerOilSlideTools(ctx, service) {
 	})));
 	return disposers;
 }
-// src/host/index.ts
 const name = PACKAGE_NAME;
 const Config = Schema.object({ defaultWorkspaceRoot: Schema.string().description("Optional fallback workspace directory when no session cwd is provided.") });
 function apply(ctx, config = {}) {
 	const assets = resolvePluginAssets();
-	const service = new OilSlideService(ctx, config, assets);
+	const service = new OilSlideService(ctx, z.strictObject({ defaultWorkspaceRoot: z.string().trim().min(1).optional() }).parse(config), assets);
 	ctx.inject(["skills"], (skillsCtx) => {
 		registerOilSlideSkill(skillsCtx, assets);
 	});
