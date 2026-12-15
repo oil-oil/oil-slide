@@ -134,6 +134,82 @@ class CliTest(unittest.TestCase):
         self.assertFalse(_chrome_checks.audit(self.index, self.verify, frames[:2], 2))
         self.assertEqual(_chrome_checks.audit(self.index, self.verify, frames, 3)[0]["code"], "CHROME_DRIFT")
 
+    def test_raster_scale_limits_and_object_fit(self):
+        Image.new("RGB", (146, 44), "navy").save(self.web/"brand.png")
+        Image.new("RGB", (200, 100), "purple").save(self.web/"shot.png")
+        (self.web/"vector.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2"/></svg>')
+
+        def img(oid, src, x, y, css, role=""):
+            return (f'<img data-oid="{oid}" {role} src="{src}" '
+                    f'style="position:absolute;left:{x}px;top:{y}px;{css}">')
+
+        body = "".join([
+            img("mark", "brand.png", 30, 40, "width:272px;height:82px", 'data-role="logo"'),
+            img("wide", "shot.png", 40, 260, "width:251px;height:100px"),
+            img("cover", "shot.png", 360, 260, "object-fit:cover;width:200px;height:150px"),
+            img("contain", "shot.png", 610, 260, "object-fit:contain;width:200px;height:360px"),
+            img("edge", "shot.png", 920, 260, "width:250px;height:125px"),
+            img("mark-edge", "shot.png", 1250, 260, "width:210px;height:105px", 'class="logo"'),
+            img("scaled", "shot.png", 1500, 260, "transform:scale(1.3)"),
+            img("rotation", "shot.png", 200, 650, "transform:rotate(45deg)"),
+            img("vector", "vector.svg?v=3", 640, 650, "width:300px", 'class="logo"'),
+            img("invisible", "shot.png", 920, 650, "width:600px;display:none"),
+            img("small-mark", "shot.png", 1200, 650, "width:212px", 'class="logo"'),
+        ])
+        deck_shell.compose_deck_file([{"html": body}], self.index)
+        report = self.check(code=1)
+        self.assertEqual(report["verdict"], "fail")
+        self.assertFalse(report["delivery_ok"])
+        issues = {e["oid"]: e for e in report["html"]["chrome_issues"] if e["code"] == "IMAGE_UPSCALED"}
+        self.assertEqual(set(issues), {"mark", "small-mark", "wide", "cover", "scaled"})
+        self.assertEqual(issues["mark"]["natural"], [146, 44])
+        self.assertEqual(issues["mark"]["rendered"], [272, 82])
+        self.assertEqual(issues["small-mark"]["limit"], 1.05)
+        self.assertEqual(issues["wide"]["limit"], 1.25)
+        self.assertEqual(issues["cover"]["rendered"], [300, 150])
+        self.assertAlmostEqual(issues["scaled"]["scale"], 1.3)
+        Image.new("RGB", (292, 88), "navy").save(self.web/"brand.png")
+        Image.new("RGB", (400, 200), "purple").save(self.web/"shot.png")
+        # Explicit dimensions prevent intrinsic-size changes in the repaired deck.
+        body = body.replace("transform:scale(1.3)", "width:200px;transform:scale(1.3)")
+        deck_shell.compose_deck_file([{"html": body}], self.index)
+        self.assertEqual(self.check("--slides", "1")["verdict"], "pass")
+
+    def test_polarity_guidance(self):
+        for file in ("SKILL.md", "references/art-directions.md", "references/brand-and-canvas.md"):
+            with self.subTest(file=file):
+                text = (SCRIPTS.parent/file).read_text()
+                self.assertIn("除非用户明确要求深浅混搭", text)
+                self.assertIn("整套统一浅底或统一深底", text)
+                self.assertIn("禁止夹入孤立的黑底或深色反白页", text)
+                self.assertNotIn("中段极性转场章节页", text)
+                self.assertNotIn("1–2 页深浅极性对比", text)
+
+    def test_player_controls_bottom_center(self):
+        from playwright.sync_api import sync_playwright
+        from html_to_pptx import find_chrome_binary
+
+        theme = {"contract": 2, "chrome": {"page": {"x": 1850, "y": 1000, "anchor": "right"}}}
+        deck_shell.compose_deck_file([{"html": "<p>Slide</p>"}] * 5, self.index, theme)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=find_chrome_binary())
+            page = browser.new_page()
+            page.goto(self.index.as_uri())
+            page.evaluate("deckApi.goTo(5)")
+            for width, height in [(1920, 1080), (920, 560)]:
+                page.set_viewport_size({"width": width, "height": height})
+                page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+                rect = page.locator("body > #deck-controls").bounding_box()
+                counter = page.locator('.is-active [data-role="page-num"]').bounding_box()
+                self.assertEqual(page.locator("#deck-counter").inner_text(), "05 / 05")
+                self.assertAlmostEqual(rect["x"] + rect["width"]/2, width/2, delta=1)
+                self.assertAlmostEqual(rect["y"] + rect["height"], height-20, delta=1)
+                self.assertLess(rect["x"] + rect["width"], counter["x"])
+            page.locator("#deck-prev").click()
+            self.assertEqual(page.locator("#deck-counter").inner_text(), "04 / 05")
+            browser.close()
+
     def test_not_run(self):
         self.assertEqual(self.check(code=2)["verdict"], "not_run")
 

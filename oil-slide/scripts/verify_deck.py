@@ -1638,7 +1638,7 @@ def capture_html_slides(
                             roleElements,
                             headerRect,
                             pageNumRect,
-                            chromeFrame: {slide:idx, offsets, occlusions, images, counters,
+                            chromeFrame: {slide:idx, offsets, occlusions, images, counters, rasters,
                                 roles:roleElements.filter(r => r.visible && (r.owned === 'chrome' ||
                                     ['logo','tag','page-num','source'].includes(r.role)))},
                         };
@@ -3461,7 +3461,7 @@ def main() -> int:
                           or prior_report.get("canvas") != report["canvas"]
                           or any(not isinstance(frame, dict) or frame.get("slide") != i or
                                  any(not isinstance(frame.get(k), list) for k in
-                                     ("roles", "images", "offsets", "occlusions", "counters"))
+                                     ("roles", "images", "offsets", "occlusions", "counters", "rasters"))
                                  for i, frame in enumerate(prior_frames, 1))):
         target_slides = None
         prior_frames = []

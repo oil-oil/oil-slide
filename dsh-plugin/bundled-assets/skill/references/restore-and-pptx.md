@@ -231,6 +231,7 @@ pdftoppm -png -r 150 verify/deck.pdf verify/pptx-page
 | 还原后坐标、配色或字高偏离参考图 | 凭肉眼估测 1K 原图像素 | 先跑 `scripts/measure_slide_layout.py` 读取 `1920×1080` 实测骨架与色值 |
 | PPTX 中软阴影边缘发灰或出现锯齿色边 | 纯色画布上使用了半透明 alpha 抠图 | 改用 `crop_asset.py --remove-bg none --fade-edge ... --matte-bg "#HEX"` 输出精确匹配底色的不透明图 |
 | PPTX 大标或大数字出现字距粘连/意外换行 | 粗体设了负 `letter-spacing` 或 `>= 800` 映射 `Arial Black` 变宽 | 粗体大标与 KPI 设 `letter-spacing: 0`，或改用 `font-weight: 700` 并预留行宽 |
+| `IMAGE_UPSCALED` | 位图 Logo 放大超过 1.05 倍，或内容图放大超过 1.25 倍 | 对照 `natural` 与 `rendered`，换高清原图、矢量 Logo 或缩小版面中的图片。不要把原小图插值放大后再贴回 |
 | PPTX 字号或坐标整体放大 1.5 倍 | 误用 96 DPI 的 `0.75 pt/px` | 统一使用 `0.5 pt/px` 与 `6350 EMU/px`（`html_to_pptx.py` 已内建） |
 | Keynote/PowerPoint 中文换行跑偏 | 仅写 `<a:latin>` 缺 `<a:ea>` | 同步写入 `<a:ea>` 并设 `margin=0` |
 | PPTX 卡片顶/底实色栏出现 1px 白缝或边角外探 | 内部填充块未按父边框宽度内缩，或与父边框叠加错位 | 使内部填充块按父边框宽度内缩，或由外层容器统一绘制边框 |

@@ -20,9 +20,54 @@ const graphics = Array.from(rootNode.querySelectorAll(chromeSelector)).filter(el
     el.querySelector('img,svg,canvas') || getComputedStyle(el).backgroundImage !== 'none' ||
     (!el.textContent.trim() && (parseCssRgba(getComputedStyle(el).backgroundColor)?.[3] || 0) > 0)));
 const offsets = [], occlusions = [], images = [], legacy = [];
+const rasters = [];
+function measureRaster(img) {
+    const src = img.currentSrc || img.getAttribute('src') || '';
+    const nw = img.naturalWidth, nh = img.naturalHeight;
+    if (!nw || !nh || /^data:image\/svg\+xml/i.test(src) || /\.svgz?(?:[?#]|$)/i.test(src)) return;
+    const cs = getComputedStyle(img);
+    const px = key => parseFloat(cs[key]) || 0;
+    let w = px('width'), h = px('height');
+    if (cs.boxSizing === 'border-box') {
+        w -= px('paddingLeft') + px('paddingRight') + px('borderLeftWidth') + px('borderRightWidth');
+        h -= px('paddingTop') + px('paddingBottom') + px('borderTopWidth') + px('borderBottomWidth');
+    }
+    if (w <= 0 || h <= 0) return;
+    // Measure the painted bitmap, not letterboxing or the cropped viewport.
+    if (cs.objectFit !== 'fill') {
+        let ratio = Math.min(w/nw, h/nh);
+        if (cs.objectFit === 'cover') ratio = Math.max(w/nw, h/nh);
+        if (cs.objectFit === 'none') ratio = 1;
+        if (cs.objectFit === 'scale-down') ratio = Math.min(1, ratio);
+        w = ratio*nw;
+        h = ratio*nh;
+    }
+    // Keep content transforms, exclude the player's fit-to-window transform.
+    // A rotation changes the bounding rectangle without enlarging the pixels.
+    let matrix = new DOMMatrix();
+    for (let node = img; node && node !== rootNode; node = node.parentElement) {
+        const style = getComputedStyle(node);
+        if (style.transform !== 'none') matrix = new DOMMatrix(style.transform).multiply(matrix);
+        if (style.scale !== 'none') {
+            const [x, y = x] = style.scale.split(/\s+/).map(Number);
+            matrix = new DOMMatrix().scale(x, y).multiply(matrix);
+        }
+        matrix = matrix.scale(parseFloat(style.zoom) || 1);
+    }
+    w *= Math.hypot(matrix.a, matrix.b);
+    h *= Math.hypot(matrix.c, matrix.d);
+    const scale = Math.max(w/nw, h/nh);
+    if (scale <= 1.05 + 1e-7) return;
+    const file = src.split(/[?#]/)[0].split('/').pop();
+    const logo = !!img.closest('[data-role="logo"],[data-oil-owned="chrome"],.logo,.brand-logo,.slide-logo') ||
+        /(?:^|[-_. ])logo(?:$|[-_. ])/i.test(file) || /\blogo\b/i.test(img.alt);
+    rasters.push({oid:img.dataset.oid || null, logo, scale, natural:[nw, nh], rendered:[w, h],
+        src:src.startsWith('data:') ? src.split(',')[0] : (img.getAttribute('src') || src).slice(0,512)});
+}
 const bound = roleElements.filter(r => r.role === 'page-num' && r.visible);
 for (const el of rootNode.querySelectorAll('*')) {
     if (!(el instanceof HTMLElement) || !visible(el)) continue;
+    if (el instanceof HTMLImageElement) measureRaster(el);
     const rect = slideRect(el.getBoundingClientRect());
     const cy = (rect.y + rect.h/2) / rootNode.offsetHeight;
     const cx = (rect.x + rect.w/2) / rootNode.offsetWidth;
@@ -166,6 +211,18 @@ def audit(html_path, out_dir, frames, total):
                 hashes[src] = _digest(root, folder, src)
             if hashes[src]:
                 groups["image", hashes[src], 0].append((n, item["rect"]))
+
+    legacy_logos = {key for (kind, key, _), entries in groups.items()
+                    if kind == "image" and len(entries) >= 3 and len({n for n, _ in entries}) == len(entries)}
+    for frame in frames:
+        for image in frame.get("rasters", []):
+            logo = image["logo"] or hashes.get(image["src"]) in legacy_logos
+            limit = 1.05 if logo else 1.25
+            if image["scale"] > limit + 1e-7:
+                errors.append(dict(code="IMAGE_UPSCALED", slide=frame["slide"], oid=image["oid"],
+                                   src=image["src"], role="logo" if logo else "content", limit=limit,
+                                   scale=round(image["scale"], 5), natural=image["natural"],
+                                   rendered=[round(v, 3) for v in image["rendered"]]))
 
     for (kind, key, _), entries in groups.items():
         slides = sorted({n for n, _ in entries})

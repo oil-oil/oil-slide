@@ -1181,7 +1181,8 @@ def assemble_deck_html(
 
     {body_child}.deck-controls {{
       position: fixed;
-      right: 24px;
+      left: 50%;
+      transform: translateX(-50%);
       bottom: 20px;
       z-index: 100;
       display: flex;
