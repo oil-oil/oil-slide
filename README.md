@@ -63,6 +63,24 @@ dsh plugin --profile web add "github:oil-oil/oil-slide#path:/dsh-plugin"
 - 只想发图文就直接下载整套图片；要改字就还原成可编辑幻灯片，再导出 PPTX 或网页。
 - 积分和 Skill、dsh 插件共用一个账号，支持支付宝、微信和银行卡充值。
 
+## 免费模板示例
+
+可以先逐页预览，挑一套结构合适的模板，下载可编辑的 `.pptx` 或 HTML。
+
+| 模板 | 画幅 | 页数 | 适用场景 |
+| --- | --- | ---: | --- |
+| [年度趋势报告](https://slide.oiloil.org/templates/trend-report-presentation-template) | 16:9 | 10 | 从行业信号讲到五个设计与文化趋势，最后列出行动建议 |
+| [SaaS 融资路演](https://slide.oiloil.org/templates/saas-pitch-deck-template) | 16:9 | 10 | 向投资人介绍产品、营收和融资计划 |
+| [B2B 销售方案](https://slide.oiloil.org/templates/b2b-sales-deck-template) | 16:9 | 9 | 从客户的业务难点讲到解决方案与实施步骤 |
+| [杂志专题](https://slide.oiloil.org/templates/editorial-magazine-presentation-template) | 16:9 | 9 | 用跨页照片和短文讲一组建筑与材料的故事 |
+| [大模型评测报告](https://slide.oiloil.org/templates/ai-benchmark-report-template) | 16:9 | 9 | 说明测试方法，对比模型在不同任务上的表现 |
+| [AI 产品发布](https://slide.oiloil.org/templates/ai-product-launch-deck-template) | 16:9 | 9 | 用实际操作演示新功能如何解决用户问题 |
+| [硕博开题与中期汇报](https://slide.oiloil.org/templates/graduate-proposal-midterm-template) | 16:9 | 9 | 交代选题依据、当前进展和下一步计划 |
+| [AI 工作流指南](https://slide.oiloil.org/templates/ai-workflow-guide-vertical-template) | 3:4 | 7 | 把自动化流程拆成读者能照着做的操作步骤 |
+| [读书笔记](https://slide.oiloil.org/templates/book-notes-vertical-template) | 3:4 | 6 | 用摘录和批注梳理一本书的核心观点 |
+
+[浏览全部模板](https://slide.oiloil.org/templates) · [按用途挑选模板](docs/templates.md)
+
 ## 怎么用
 
 告诉 Agent 主题、场合和大概页数就行。需求比较宽泛时，它会先问两三个问题，给你看大纲和三个画风方向，你挑一个再开始：
